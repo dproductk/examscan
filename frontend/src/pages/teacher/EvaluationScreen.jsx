@@ -8,6 +8,8 @@ import { getMarkingSchemes } from '../../api/markingSchemes'
 import { API_BASE_URL } from '../../api/config'
 import { formatBadgeLabel, getPartStableId, computeEvaluationScore } from '../../utils/scoring'
 import { nextMarkValue, previousMarkValue, clickMarkValue } from '../../utils/marking'
+import { isMinimumReached } from '../../utils/minimum'
+import { createMinimumNotice, advanceMinimumNotice } from '../../utils/minimumNotice'
 import PDFViewer from '../../components/PDFViewer'
 import QuestionMarkRow from '../../components/QuestionMarkRow'
 import LoadingSpinner from '../../components/LoadingSpinner'
@@ -18,6 +20,10 @@ const FLAG_REASONS = [
   { value: 'Missing Pages', label: 'Missing Pages' },
   { value: 'Other',         label: 'Other' },
 ]
+
+const MINIMUM_REACHED_MESSAGE =
+  'Minimum reached for all sections. You can continue marking any extra answers.'
+const MINIMUM_NOTICE_MS = 6000
 
 function populatePlacementsFromSaved(evalDataOrPositions, schemeObj) {
   if (!schemeObj?.sections) return {}
@@ -141,8 +147,10 @@ function EvaluationScreen() {
   const [activeQuestionId, setActiveQuestionId] = useState(null)
   const [placements, setPlacements] = useState({})
   // { [stableId]: { value, page, xPercent, yPercent, label, isExtra } | null }
+  const [blankPages, setBlankPages] = useState([])
   const [showNoQHint, setShowNoQHint] = useState(false)
   const [lastSaved, setLastSaved] = useState(null)
+  const [loadedPaperId, setLoadedPaperId] = useState(null)
   const [markingMethod, setMarkingMethod] = useState('increment') // 'increment' | 'quickmark'
   const [quickMarkState, setQuickMarkState] = useState(null)
 
@@ -158,6 +166,11 @@ function EvaluationScreen() {
   const handleVisiblePageChange = useCallback((page) => {
     visiblePageRef.current = page
   }, [])
+
+  // One-time "minimum reached" notice, scoped to the current paper.
+  const minimumNoticeRef = useRef(createMinimumNotice(null))
+  const minimumNoticeTimer = useRef(null)
+  const loadGenerationRef = useRef(0)
 
   // Flatten all question parts from the marking scheme with collision-proof stable IDs
   const allQuestions = useMemo(() => {
@@ -221,10 +234,21 @@ function EvaluationScreen() {
     setExistingResult(null)
     setMarkedPdfUrl(null)
     setPlacements({})
+    setBlankPages([])
     setActiveQuestionId(null)
     setIsSubmitted(!!location.state?.isCompleted)
     setMessage({ type: '', text: '' })
     setLoading(true)
+    setLoadedPaperId(null)
+
+    const loadGeneration = ++loadGenerationRef.current
+
+    // Each paper gets its own one-time minimum notice.
+    minimumNoticeRef.current = createMinimumNotice(id)
+    if (minimumNoticeTimer.current) {
+      clearTimeout(minimumNoticeTimer.current)
+      minimumNoticeTimer.current = null
+    }
 
     const fetchData = async () => {
       try {
@@ -269,11 +293,12 @@ function EvaluationScreen() {
             setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${existingEval.id}/marked-pdf/`)
           }
 
-          // ── Pre-populate placements from saved evaluation data ─────────
+          // ── Pre-populate placements & blank pages from saved evaluation ──
           if (activeScheme) {
             const populated = populatePlacementsFromSaved(existingEval, activeScheme)
             setPlacements(populated)
           }
+          setBlankPages(Array.isArray(existingEval.blank_pages) ? existingEval.blank_pages : [])
         } catch {
           // No existing evaluation — fine
         }
@@ -326,6 +351,7 @@ function EvaluationScreen() {
               if (!existingEval) {
                 // No moderator eval yet — use assessor's marks and positions
                 setPlacements(assessorPlacements)
+                setBlankPages(Array.isArray(assessorData.blank_pages) ? assessorData.blank_pages : [])
               } else {
                 // Moderator eval exists — keep moderator's marks but fill in
                 // any missing badge positions from the assessor's stickers
@@ -372,12 +398,50 @@ function EvaluationScreen() {
       } catch {
         setMessage({ type: 'error', text: 'Failed to load evaluation data.' })
       } finally {
+        if (loadGenerationRef.current === loadGeneration) {
+          setLoadedPaperId(id)
+        }
         setLoading(false)
       }
     }
 
     fetchData()
   }, [id, location.state])
+
+  // ── Minimum-reached notice ────────────────────────────────────────────────
+  // Show once when the assessor's marking first lifts every scheme group to
+  // its required minimum. A saved paper that is already complete is treated as
+  // already notified, so loading/autosave/edits/mode switches cannot re-show it.
+  useEffect(() => {
+    // Wait for this paper's saved placements; avoid arming on the reset render.
+    if (loading || loadedPaperId !== id) return
+    if (!scheme || isSubmitted || assessmentType || evalRole !== 'assessor') return
+
+    const notice = minimumNoticeRef.current
+    if (notice.paperId !== id || notice.notified) return
+
+    const met = isMinimumReached(scheme.sections, placements)
+
+    if (advanceMinimumNotice(notice, met)) {
+      setMessage({ type: 'success', text: MINIMUM_REACHED_MESSAGE })
+
+      if (minimumNoticeTimer.current) clearTimeout(minimumNoticeTimer.current)
+      minimumNoticeTimer.current = window.setTimeout(() => {
+        setMessage(prev => (
+          prev.text === MINIMUM_REACHED_MESSAGE ? { type: '', text: '' } : prev
+        ))
+        minimumNoticeTimer.current = null
+      }, MINIMUM_NOTICE_MS)
+    }
+  }, [loading, loadedPaperId, scheme, placements, isSubmitted, assessmentType, evalRole, id])
+
+  // Clear the auto-hide timer if the screen unmounts.
+  useEffect(() => () => {
+    if (minimumNoticeTimer.current) {
+      clearTimeout(minimumNoticeTimer.current)
+      minimumNoticeTimer.current = null
+    }
+  }, [])
 
   // ── Click-to-mark handlers ─────────────────────────────────────────────
 
@@ -394,19 +458,22 @@ function EvaluationScreen() {
     if (!q) return
     setPlacements(prev => {
       const cur = prev[qKey]
+      const fallbackPage = blankPages.includes(visiblePageRef.current) ? null : visiblePageRef.current
+      const page = cur?.page ?? fallbackPage
+      const hasSpot = page !== null && page !== undefined
       return {
         ...prev,
         [qKey]: {
           ...(cur || {}),
           value: nextMarkValue(cur?.value, q.maxMarks, 0.5),
-          page: cur?.page ?? visiblePageRef.current,
-          xPercent: cur?.xPercent ?? 5,
-          yPercent: cur?.yPercent ?? 10,
+          page,
+          xPercent: cur?.xPercent ?? (hasSpot ? 5 : null),
+          yPercent: cur?.yPercent ?? (hasSpot ? 10 : null),
           label: q.badgeLabel || cur?.label,
         },
       }
     })
-  }, [allQuestions])
+  }, [allQuestions, blankPages])
 
   const handleDecrement = useCallback((qKey) => {
     setPlacements(prev => {
@@ -471,18 +538,21 @@ function EvaluationScreen() {
     const q = allQuestions.find(q => q.key === qKey)
     setPlacements(prev => {
       const cur = prev[qKey]
+      const fallbackPage = blankPages.includes(visiblePageRef.current) ? null : visiblePageRef.current
+      const page = cur?.page ?? fallbackPage
+      const hasSpot = page !== null && page !== undefined
       return {
         ...prev,
         [qKey]: {
           value,
-          page: cur?.page ?? visiblePageRef.current,
-          xPercent: cur?.xPercent ?? 5,
-          yPercent: cur?.yPercent ?? 10,
+          page,
+          xPercent: cur?.xPercent ?? (hasSpot ? 5 : null),
+          yPercent: cur?.yPercent ?? (hasSpot ? 10 : null),
           label: q?.badgeLabel || cur?.label,
         }
       }
     })
-  }, [allQuestions])
+  }, [allQuestions, blankPages])
 
   const handleQuestionClick = useCallback((qKey, source) => {
     if (source === 'tab') {
@@ -496,6 +566,10 @@ function EvaluationScreen() {
 
   // PDF click — open the Quick Mark grid, or add/move a sticker (Increment).
   const handlePdfClick = useCallback((pageNumber, xPct, yPct, mouseEvent) => {
+    if (blankPages.includes(pageNumber)) {
+      setMessage({ type: 'error', text: `Page ${pageNumber} is marked blank — unmark it before placing marks.` })
+      return
+    }
     if (!activeQuestionId) {
       setShowNoQHint(true)
       setTimeout(() => setShowNoQHint(false), 1500)
@@ -555,7 +629,7 @@ function EvaluationScreen() {
         },
       }
     })
-  }, [activeQuestionId, allQuestions, markingMethod, placements, isQuestionLockedForCorrection])
+  }, [activeQuestionId, allQuestions, blankPages, markingMethod, placements, isQuestionLockedForCorrection])
 
   // Sticker click — open the score pad (Quick Mark) or add half a mark
   // (Increment method). Click bubbling is stopped inside PlacedSticker so the
@@ -604,6 +678,29 @@ function EvaluationScreen() {
     }))
   }, [])
 
+  // Toggle page-level blank tag (does not affect marks/scoring)
+  const handleToggleBlankPage = useCallback((pageNum) => {
+    if (!blankPages.includes(pageNum)) {
+      const hasStickerOnPage = Object.values(placements).some(
+        (p) => p && p.page === pageNum && p.xPercent !== null && p.xPercent !== undefined
+      )
+      if (hasStickerOnPage) {
+        setMessage({ type: 'error', text: `Remove mark badges from page ${pageNum} before marking it blank.` })
+        return
+      }
+      setQuickMarkState(null)
+    }
+    setBlankPages(prev => {
+      const next = new Set(prev)
+      if (next.has(pageNum)) {
+        next.delete(pageNum)
+      } else {
+        next.add(pageNum)
+      }
+      return Array.from(next).sort((a, b) => a - b)
+    })
+  }, [blankPages, placements])
+
   // Tab key navigation
   useEffect(() => {
     const handleGlobalTab = (e) => {
@@ -621,7 +718,14 @@ function EvaluationScreen() {
   /** Convert placements → API payload */
   const buildMarkPositionsPayload = useCallback((pos) => {
     return Object.entries(pos)
-      .filter(([, p]) => p !== null && p !== undefined && p.value !== null && p.value !== undefined)
+      .filter(([, p]) =>
+        p !== null && p !== undefined &&
+        p.value !== null && p.value !== undefined &&
+        p.page !== null && p.page !== undefined &&
+        !blankPages.includes(p.page) &&
+        p.xPercent !== null && p.xPercent !== undefined &&
+        p.yPercent !== null && p.yPercent !== undefined
+      )
       .map(([question_id, p]) => {
         const qInfo = allQuestions.find(q => q.key === question_id)
         const isExtra = excludedPartIds.has(question_id)
@@ -636,7 +740,7 @@ function EvaluationScreen() {
           is_extra: isExtra,
         }
       })
-  }, [allQuestions, excludedPartIds])
+  }, [allQuestions, blankPages, excludedPartIds])
 
   /** Build section_results from placements for submit/draft */
   const buildSectionResults = useCallback(() => {
@@ -676,6 +780,7 @@ function EvaluationScreen() {
         answer_sheet: parseInt(id),
         section_results: sr,
         mark_positions: buildMarkPositionsPayload(placements),
+        blank_pages: blankPages,
         role: evalRole,
       })
       setLastSaved(new Date())
@@ -684,7 +789,7 @@ function EvaluationScreen() {
     } finally {
       draftSaving.current = false
     }
-  }, [id, buildSectionResults, buildMarkPositionsPayload, placements])
+  }, [id, buildSectionResults, buildMarkPositionsPayload, placements, blankPages, evalRole])
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -702,6 +807,8 @@ function EvaluationScreen() {
         answer_sheet: parseInt(id),
         section_results: buildSectionResults(),
         mark_positions: buildMarkPositionsPayload(placements),
+        blank_pages: blankPages,
+        role: evalRole,
       })
       navigator.sendBeacon &&
         navigator.sendBeacon(
@@ -711,7 +818,7 @@ function EvaluationScreen() {
     }
     window.addEventListener('beforeunload', handleUnload)
     return () => window.removeEventListener('beforeunload', handleUnload)
-  }, [id, placements, buildSectionResults, buildMarkPositionsPayload])
+  }, [id, placements, blankPages, evalRole, buildSectionResults, buildMarkPositionsPayload])
 
   // ── Submit ────────────────────────────────────────────────────────────────
   const handleSubmit = async () => {
@@ -735,6 +842,7 @@ function EvaluationScreen() {
         res = await correctCriticalMarks(parseInt(id), {
           section_results: sectionResults,
           mark_positions: buildMarkPositionsPayload(placements),
+          blank_pages: blankPages,
         })
         setMessage({ type: 'success', text: `✓ Correction submitted! Total: ${res.data.total_marks}` })
         setTimeout(() => navigate('/teacher/dashboard'), 1500)
@@ -747,6 +855,7 @@ function EvaluationScreen() {
         section_results:        sectionResults,
         pdf_version_at_grading: 1,
         mark_positions:         buildMarkPositionsPayload(placements),
+        blank_pages:            blankPages,
         role:                   evalRole,
       }
 
@@ -770,13 +879,13 @@ function EvaluationScreen() {
       }
     } catch (err) {
       const errData = err.response?.data
-      if (typeof errData === 'object' && !errData.error) {
+      if (errData && typeof errData === 'object' && !Array.isArray(errData) && !errData.error) {
         const messages = Object.entries(errData)
           .map(([field, msgs]) => `${field}: ${Array.isArray(msgs) ? msgs.join(', ') : msgs}`)
           .join('; ')
         setMessage({ type: 'error', text: messages })
       } else {
-        setMessage({ type: 'error', text: errData?.error || 'Submission failed.' })
+        setMessage({ type: 'error', text: errData?.error || err.message || 'Submission failed.' })
       }
     } finally {
       setSubmitting(false)
@@ -934,7 +1043,10 @@ function EvaluationScreen() {
       {message.text && (
         <div
           className={`toast ${message.type === 'error' ? 'toast-error' : 'toast-success'}`}
-          style={{ position: 'fixed', top: '72px', left: '50%', transform: 'translateX(-50%)', zIndex: 300 }}
+          style={{
+            position: 'fixed', top: '72px', left: '50%', transform: 'translateX(-50%)', zIndex: 300,
+            ...(message.text === MINIMUM_REACHED_MESSAGE ? { pointerEvents: 'none' } : {}),
+          }}
         >
           {message.text}
         </div>
@@ -962,6 +1074,9 @@ function EvaluationScreen() {
             isQuickMark={markingMethod === 'quickmark'}
             excludedPartIds={isSubmitted ? (new Set(existingResult?.excluded_part_ids || Array.from(excludedPartIds))) : new Set()}
             isSubmitted={isSubmitted}
+            blankPages={blankPages}
+            onToggleBlankPage={isSubmitted ? undefined : handleToggleBlankPage}
+            onBlankPageBlocked={(pg) => setMessage({ type: 'error', text: `Page ${pg} is marked blank — unmark it before placing marks.` })}
             quickMarkState={quickMarkState ? {
               ...quickMarkState,
               currentValue: placements[quickMarkState.questionId]?.value ?? quickMarkState.currentValue ?? null,
@@ -1186,16 +1301,16 @@ function EvaluationScreen() {
               ) : (
                 <button
                   onClick={handleSubmit}
-                  disabled={markedCount === 0 || submitting}
+                  disabled={(markedCount === 0 && blankPages.length === 0) || submitting}
                   style={{
                     width: '100%', padding: '12px',
-                    background: markedCount > 0
+                    background: (markedCount > 0 || blankPages.length > 0)
                       ? (assessmentType === 'high_score' || assessmentType === 'correction' ? '#D97706' : '#1D9E75')
                       : 'var(--bg-primary)',
-                    color: markedCount > 0 ? '#fff' : 'var(--text-muted)',
+                    color: (markedCount > 0 || blankPages.length > 0) ? '#fff' : 'var(--text-muted)',
                     border: 'none', borderRadius: 'var(--radius-md)',
                     fontSize: '15px', fontWeight: '600',
-                    cursor: markedCount > 0 ? 'pointer' : 'not-allowed',
+                    cursor: (markedCount > 0 || blankPages.length > 0) ? 'pointer' : 'not-allowed',
                   }}
                 >
                   {submitting ? 'Submitting...'

@@ -97,6 +97,26 @@ def _draw_badge(c, x_pt, y_pt, badge, page_w: float = 600, page_h: float = 800):
     )
 
 
+def _draw_blank_stamp(c, page_w: float, page_h: float):
+    """Draw a clear 'BLANK PAGE' stamp in the top-right corner of the page."""
+    text = 'BLANK PAGE'
+    font_size = 10
+    c.setFont('Helvetica-Bold', font_size)
+    text_w = c.stringWidth(text, 'Helvetica-Bold', font_size)
+    stamp_w = text_w + 18
+    stamp_h = 22
+    bx = max(10, page_w - stamp_w - 14)
+    by = max(10, page_h - stamp_h - 14)
+
+    c.setFillColor(HexColor('#FEF3C7'))
+    c.setStrokeColor(HexColor('#D97706'))
+    c.setLineWidth(1.2)
+    c.roundRect(bx, by, stamp_w, stamp_h, BADGE_RADIUS, fill=1, stroke=1)
+
+    c.setFillColor(HexColor('#92400E'))
+    c.drawString(bx + 9, by + (stamp_h - font_size) / 2 + 2, text)
+
+
 def _extract_page_image(page):
     """
     Extract the first image XObject from a PDF page.
@@ -124,11 +144,11 @@ def _extract_page_image(page):
     return None
 
 
-def _build_page_with_badges(page_w, page_h, image_data, badges):
+def _build_page_with_badges(page_w, page_h, image_data, badges, is_blank=False):
     """
     Build a complete single-page PDF:
       1. Draw the original scanned image to fill the page.
-      2. Draw all mark badges on top.
+      2. Draw all mark badges (and optional BLANK PAGE stamp) on top.
 
     This avoids pypdf merge_page entirely, so badges are guaranteed
     to render correctly in all PDF viewers (Edge, Chrome, Adobe, etc.).
@@ -151,6 +171,9 @@ def _build_page_with_badges(page_w, page_h, image_data, badges):
 
         _draw_badge(c, cx, cy, badge, page_w, page_h)
 
+    if is_blank:
+        _draw_blank_stamp(c, page_w, page_h)
+
     c.save()
     buf.seek(0)
     return buf.read()
@@ -161,6 +184,7 @@ def annotate_pdf(
     mark_positions: list,
     output_pdf_path: str,
     section_results: list = None,
+    blank_pages: list = None,
 ) -> str:
     """
     Bake red mark badges onto the original PDF and save as a new file.
@@ -206,14 +230,27 @@ def annotate_pdf(
                         part_marks[f"{q_name}_{sq_name}_{p_name}"] = val
                         part_marks[f"{q_name}.{sq_name}.{p_name}"] = val
 
+    blank_page_set = set()
+    for raw_page in (blank_pages or []):
+        if isinstance(raw_page, bool):
+            continue
+        try:
+            p_num = int(raw_page)
+            if p_num >= 1:
+                blank_page_set.add(p_num)
+        except (TypeError, ValueError):
+            continue
+
     # Group badges by 1-indexed page number, enriching value from authoritative section_results
     pages_with_badges: dict[int, list] = {}
-    for badge in mark_positions:
+    for badge in (mark_positions or []):
         b_copy = dict(badge)
+        if b_copy.get('x_percent') is None or b_copy.get('y_percent') is None:
+            continue
         b_id = b_copy.get('part_id') or b_copy.get('question_id')
         if b_id in part_marks:
             b_copy['value'] = part_marks[b_id]
-        page_no = int(b_copy.get('page', 1))
+        page_no = int(b_copy.get('page') or 1)
         pages_with_badges.setdefault(page_no, []).append(b_copy)
 
     reader = PdfReader(original_pdf_path)
@@ -221,8 +258,10 @@ def annotate_pdf(
 
     for page_idx, page in enumerate(reader.pages):
         page_no = page_idx + 1
+        is_blank = page_no in blank_page_set
+        page_badges = pages_with_badges.get(page_no, [])
 
-        if page_no in pages_with_badges:
+        if page_badges or is_blank:
             page_w = float(page.mediabox.width)
             page_h = float(page.mediabox.height)
 
@@ -235,7 +274,8 @@ def annotate_pdf(
                     # Rebuild the page from scratch: image + badges
                     new_page_bytes = _build_page_with_badges(
                         page_w, page_h, img_data,
-                        pages_with_badges[page_no],
+                        page_badges,
+                        is_blank=is_blank,
                     )
                     new_page = PdfReader(io.BytesIO(new_page_bytes)).pages[0]
                     writer.add_page(new_page)
@@ -246,17 +286,19 @@ def annotate_pdf(
             # Fallback: no extractable image or PIL could not identify it — use merge_page
             overlay_buf = io.BytesIO()
             c = rl_canvas.Canvas(overlay_buf, pagesize=(page_w, page_h))
-            for badge in pages_with_badges[page_no]:
+            for badge in page_badges:
                 cx = (badge['x_percent'] / 100.0) * page_w
                 cy = page_h - (badge['y_percent'] / 100.0) * page_h
                 _draw_badge(c, cx, cy, badge, page_w, page_h)
+            if is_blank:
+                _draw_blank_stamp(c, page_w, page_h)
             c.save()
             overlay_buf.seek(0)
             overlay_page = PdfReader(overlay_buf).pages[0]
             page.merge_page(overlay_page, over=True)
             writer.add_page(page)
         else:
-            # No badges on this page — copy unchanged
+            # No badges or blank stamp on this page — copy unchanged
             writer.add_page(page)
 
     # Ensure output directory exists

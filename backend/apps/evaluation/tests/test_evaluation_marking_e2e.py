@@ -414,3 +414,80 @@ class EvaluationMarkingE2ETest(APITestCase):
         self.assertIn('Q1(a) · 2.5*', amended_page_text, "Badge for p_a1 must now have asterisk")
         self.assertIn('Q1(b) · 5', amended_page_text, "Badge for p_a2 must now show 5 without asterisk")
         self.assertIn('Q1(c) · 4', amended_page_text)
+
+    @patch('apps.evaluation.pdf_worker.submit_pdf_task')
+    def test_blank_pages_tagging_and_pdf_annotation(self, mock_pdf_task):
+        """
+        Blank page tags:
+        - Saved cleanly on draft & final submit (deduped, sorted, positive integers).
+        - Invalid blank_pages payloads are rejected on submit.
+        - Never affect total_marks or excluded_part_ids.
+        - process_pdf_task runs (not skipped) even with blank_pages only and stamps BLANK PAGE on PDF.
+        """
+        from apps.evaluation.pdf_worker import process_pdf_task
+
+        self.client.force_authenticate(user=self.teacher)
+        section_results_payload = [
+            {
+                "name": "Q1",
+                "rule": "any",
+                "rule_count": 2,
+                "sub_questions": [
+                    {"name": "1a", "parts": [{"name": "i", "max_marks": 5, "marks_obtained": 3, "part_id": "p_a1"}]},
+                    {"name": "1b", "parts": [{"name": "i", "max_marks": 5, "marks_obtained": None, "part_id": "p_a2"}]},
+                    {"name": "1c", "parts": [{"name": "i", "max_marks": 5, "marks_obtained": None, "part_id": "p_a3"}]},
+                    {"name": "1d", "parts": [{"name": "i", "max_marks": 5, "marks_obtained": None, "part_id": "p_a4"}]},
+                ],
+            }
+        ]
+
+        # 1. Draft save deduplicates & sorts blank_pages
+        draft_resp = self.client.patch('/api/evaluations/draft/', {
+            'answer_sheet': self.sheet.id,
+            'role': 'assessor',
+            'section_results': section_results_payload,
+            'mark_positions': [],
+            'blank_pages': [1, 1, -2, '1'],
+        }, format='json')
+        self.assertEqual(draft_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(draft_resp.data['total_marks'], 3)
+
+        eval_db = EvaluationResult.objects.get(answer_sheet=self.sheet, role='assessor')
+        self.assertEqual(eval_db.blank_pages, [1])
+
+        # 2. Invalid blank_pages rejected on final submit
+        bad_resp = self.client.post('/api/evaluations/', {
+            'answer_sheet': self.sheet.id,
+            'role': 'assessor',
+            'section_results': section_results_payload,
+            'mark_positions': [],
+            'blank_pages': [0],
+        }, format='json')
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Valid final submit with blank_pages only (no mark_positions) still queues PDF
+        submit_resp = self.client.post('/api/evaluations/', {
+            'answer_sheet': self.sheet.id,
+            'role': 'assessor',
+            'section_results': section_results_payload,
+            'mark_positions': [],
+            'blank_pages': [1],
+        }, format='json')
+        self.assertIn(submit_resp.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertEqual(submit_resp.data['blank_pages'], [1])
+        self.assertEqual(submit_resp.data['total_marks'], 3)
+        mock_pdf_task.assert_called()
+
+        eval_db.refresh_from_db()
+        self.assertEqual(eval_db.pdf_status, 'pending')
+
+        # 4. Run pdf_worker synchronously and verify BLANK PAGE stamp on generated PDF
+        process_pdf_task(eval_db.pk)
+        eval_db.refresh_from_db()
+        self.assertEqual(eval_db.pdf_status, 'completed')
+        self.assertTrue(eval_db.marked_pdf_path)
+
+        full_pdf_path = os.path.join(_TEST_MEDIA_DIR, eval_db.marked_pdf_path)
+        self.assertTrue(os.path.exists(full_pdf_path))
+        page1_text = PdfReader(full_pdf_path).pages[0].extract_text()
+        self.assertIn('BLANK PAGE', page1_text)

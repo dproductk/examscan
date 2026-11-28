@@ -29,6 +29,7 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             'was_amended', 'amended_at',
             # Badge fields
             'mark_positions', 'marked_pdf_path',
+            'blank_pages',
             'pdf_status', 'pdf_error',
             'excluded_part_ids',
         ]
@@ -49,6 +50,27 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             return self._excluded_part_ids
         res = compute_evaluation_score(obj.section_results or [])
         return sorted(list(res.get('excluded_part_ids', set())))
+
+    def validate_blank_pages(self, value):
+        """Page-level blank tags are a sorted, unique list of positive page numbers."""
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError('blank_pages must be a list of page numbers.')
+
+        pages = set()
+        for raw in value:
+            if isinstance(raw, bool):
+                raise serializers.ValidationError('blank_pages must contain page numbers, not true/false.')
+            try:
+                page = int(raw)
+            except (TypeError, ValueError):
+                raise serializers.ValidationError('blank_pages must contain whole page numbers.')
+            if page < 1:
+                raise serializers.ValidationError('blank_pages page numbers must be 1 or greater.')
+            pages.add(page)
+
+        return sorted(pages)
 
     def validate_section_results(self, value):
         """Validate marks_obtained for every part using the Q -> SQ -> Part schema."""

@@ -25,7 +25,13 @@ pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/b
  *   onStickerIncrement   fn(key)
  *   onStickerDecrement   fn(key)
  *   onVisiblePageChange  fn(pageNumber)
- *   showNoQHint          bool
+ *   isQuickMark          bool
+ *   excludedPartIds      Set
+ *   isSubmitted          bool
+ *   quickMarkState       object|null
+ *   blankPages           array        — sorted 1-indexed page numbers tagged blank
+ *   onToggleBlankPage    fn(pageNumber)
+ *   onBlankPageBlocked   fn(pageNumber) — called when clicking on a blank page to mark
  *
  * Legacy props (readOnly / old mode):
  *   markPositions, onBadgePositionChange, onBadgeRemove
@@ -42,6 +48,10 @@ function PDFViewer({
   excludedPartIds = new Set(),
   isSubmitted = false,
   quickMarkState = null,
+  // Blank page tagging
+  blankPages = [],
+  onToggleBlankPage,
+  onBlankPageBlocked,
   // Legacy props for readOnly badge rendering
   markPositions = {}, onBadgePositionChange, onBadgeRemove,
 }) {
@@ -150,6 +160,7 @@ function PDFViewer({
 
   const badgeCount = Object.keys(placements).length || (readOnly ? Object.keys(markPositions).length : 0)
   const useNewMode = true
+  const blankPageSet = useMemo(() => new Set(blankPages || []), [blankPages])
 
   return (
     <div id="pdf-viewer" style={{ height: '100%', display: 'flex', flexDirection: 'column', position: 'relative' }}>
@@ -166,9 +177,26 @@ function PDFViewer({
           flexShrink:     0,
         }}
       >
-        <span style={{ fontSize: 'var(--font-size-sm)', color: 'var(--text-muted)' }}>
-          {numPages ? `${numPages} page${numPages > 1 ? 's' : ''}` : 'Loading...'}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 'var(--font-size-sm)', color: 'var(--text-muted)' }}>
+            {numPages ? `${numPages} page${numPages > 1 ? 's' : ''}` : 'Loading...'}
+          </span>
+          {blankPageSet.size > 0 && (
+            <span
+              style={{
+                fontSize: '11px',
+                fontWeight: 600,
+                padding: '2px 8px',
+                borderRadius: '999px',
+                background: '#FEF3C7',
+                border: '1px solid #F59E0B',
+                color: '#92400E',
+              }}
+            >
+              Blank: p. {Array.from(blankPageSet).sort((a, b) => a - b).join(', ')}
+            </span>
+          )}
+        </div>
         <div style={{ display: 'flex', gap: '0.5rem' }}>
           <button className="btn btn-ghost btn-sm" onClick={zoomOut} id="pdf-zoom-out">−</button>
           <span style={{ fontSize: 'var(--font-size-sm)', color: 'var(--text-secondary)', minWidth: '3rem', textAlign: 'center' }}>
@@ -250,9 +278,15 @@ function PDFViewer({
                       position: 'relative',
                       display: 'inline-block',
                       lineHeight: 0,
-                      cursor: (useNewMode && onPdfClick) ? 'crosshair' : 'default',
+                      cursor: blankPageSet.has(pageNumber)
+                        ? (useNewMode && onPdfClick ? 'not-allowed' : 'default')
+                        : ((useNewMode && onPdfClick) ? 'crosshair' : 'default'),
                     }}
                     onClick={useNewMode && onPdfClick ? (e) => {
+                      if (blankPageSet.has(pageNumber)) {
+                        onBlankPageBlocked?.(pageNumber)
+                        return
+                      }
                       const rect = e.currentTarget.getBoundingClientRect()
                       const xPct = Math.min(93, Math.max(2, ((e.clientX - rect.left) / rect.width) * 100))
                       const yPct = Math.min(95, Math.max(2, ((e.clientY - rect.top) / rect.height) * 100))
@@ -266,6 +300,62 @@ function PDFViewer({
                       renderAnnotationLayer={true}
                       loading={<LoadingSpinner size={24} />}
                     />
+
+                    {/* Blank page watermark tint & corner tag */}
+                    {blankPageSet.has(pageNumber) && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          background: 'rgba(245, 158, 11, 0.08)',
+                          border: '2px dashed rgba(217, 119, 6, 0.45)',
+                          pointerEvents: 'none',
+                          zIndex: 5,
+                        }}
+                      />
+                    )}
+                    {(blankPageSet.has(pageNumber) || (!readOnly && onToggleBlankPage)) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!readOnly && onToggleBlankPage) onToggleBlankPage(pageNumber)
+                        }}
+                        disabled={readOnly || !onToggleBlankPage}
+                        title={
+                          readOnly
+                            ? 'Tagged as blank page'
+                            : blankPageSet.has(pageNumber)
+                              ? 'Click to remove blank page tag'
+                              : 'Tag this page as blank'
+                        }
+                        style={{
+                          position: 'absolute',
+                          top: '10px',
+                          right: '10px',
+                          zIndex: 25,
+                          padding: '4px 10px',
+                          borderRadius: '999px',
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          lineHeight: 1.2,
+                          letterSpacing: '0.02em',
+                          cursor: (!readOnly && onToggleBlankPage) ? 'pointer' : 'default',
+                          border: blankPageSet.has(pageNumber)
+                            ? '1px solid #D97706'
+                            : '1px solid rgba(148, 163, 184, 0.65)',
+                          background: blankPageSet.has(pageNumber)
+                            ? '#FEF3C7'
+                            : 'rgba(255, 255, 255, 0.9)',
+                          color: blankPageSet.has(pageNumber) ? '#92400E' : '#475569',
+                          boxShadow: '0 1px 4px rgba(0, 0, 0, 0.12)',
+                        }}
+                      >
+                        {blankPageSet.has(pageNumber)
+                          ? (readOnly ? 'BLANK PAGE' : 'BLANK PAGE ×')
+                          : 'Mark blank'}
+                      </button>
+                    )}
 
                     {/* New mode: PlacedSticker overlays */}
                     {pageStickers.map(([qKey, p]) => {

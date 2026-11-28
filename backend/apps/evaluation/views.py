@@ -33,6 +33,23 @@ class IsTeacherOrExamDept(IsAuthenticated):
         return request.user.role in ('teacher', 'exam_dept')
 
 
+def _clean_blank_pages(value):
+    """Return a sorted, unique list of positive page numbers from untrusted input."""
+    if not isinstance(value, list):
+        return []
+    pages = set()
+    for raw in value:
+        if isinstance(raw, bool):
+            continue
+        try:
+            page = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if page >= 1:
+            pages.add(page)
+    return sorted(pages)
+
+
 # ─────────────────────────────────────────────────────────
 # Marking Scheme Views (unchanged)
 # ─────────────────────────────────────────────────────────
@@ -182,7 +199,7 @@ class EvaluationCreateView(APIView):
 
     def post(self, request):
         answer_sheet_id = request.data.get('answer_sheet')
-        mark_positions = request.data.get('mark_positions', [])
+        mark_positions = request.data.get('mark_positions') or []
         role = request.data.get('role', 'assessor')
 
         try:
@@ -271,7 +288,7 @@ class EvaluationCreateView(APIView):
             is_new = True
 
         # ── Queue PDF generation in background — do NOT block the response ──
-        if mark_positions and role == 'assessor':
+        if (instance.mark_positions or instance.blank_pages) and role == 'assessor':
             instance.pdf_status = 'pending'
             instance.save(update_fields=['pdf_status'])
             from .pdf_worker import submit_pdf_task
@@ -294,6 +311,7 @@ class EvaluationCreateView(APIView):
                 'role': instance.role,
                 'pdf_status': instance.pdf_status,
                 'badge_count': len(mark_positions),
+                'blank_page_count': len(instance.blank_pages or []),
             },
             notes=f'Evaluated ({role}) by {request.user.full_name}. Total: {instance.total_marks}.',
         )
@@ -388,7 +406,7 @@ class EvaluationAmendView(APIView):
         result.mark_positions = amended_positions
 
         # Re-queue marked PDF generation to reflect updated marks and asterisks
-        if result.mark_positions and result.role == 'assessor':
+        if (result.mark_positions or result.blank_pages) and result.role == 'assessor':
             result.pdf_status = 'pending'
             result.save()
             from .pdf_worker import submit_pdf_task
@@ -451,16 +469,20 @@ class SaveEvaluationDraftView(APIView):
             p_copy['is_extra'] = False
             draft_mark_positions.append(p_copy)
 
+        defaults = {
+            'teacher': request.user,
+            'section_results': clean_section_results,
+            'mark_positions': draft_mark_positions,
+            'total_marks': total,
+            'pdf_version_at_grading': sheet.pdf_version,
+        }
+        if 'blank_pages' in request.data:
+            defaults['blank_pages'] = _clean_blank_pages(request.data.get('blank_pages'))
+
         result, created = EvaluationResult.objects.update_or_create(
             answer_sheet=sheet,
             role=role,
-            defaults={
-                'teacher': request.user,
-                'section_results': clean_section_results,
-                'mark_positions': draft_mark_positions,
-                'total_marks': total,
-                'pdf_version_at_grading': sheet.pdf_version,
-            }
+            defaults=defaults,
         )
 
         if sheet.status == 'assigned':
@@ -1204,12 +1226,14 @@ class CorrectCriticalMarksView(APIView):
         assessor_eval.section_results = section_results
         assessor_eval.total_marks = total
         assessor_eval.mark_positions = mark_positions
-        assessor_eval.save(update_fields=[
-            'section_results', 'total_marks', 'mark_positions',
-        ])
+        update_fields = ['section_results', 'total_marks', 'mark_positions']
+        if 'blank_pages' in request.data:
+            assessor_eval.blank_pages = _clean_blank_pages(request.data.get('blank_pages'))
+            update_fields.append('blank_pages')
+        assessor_eval.save(update_fields=update_fields)
 
         # Re-queue PDF generation
-        if mark_positions:
+        if mark_positions or assessor_eval.blank_pages:
             assessor_eval.pdf_status = 'pending'
             assessor_eval.save(update_fields=['pdf_status'])
             from .pdf_worker import submit_pdf_task

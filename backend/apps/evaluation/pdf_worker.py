@@ -124,12 +124,13 @@ def process_pdf_task(evaluation_id: int):
 
     sheet = result.answer_sheet
     mark_positions = result.mark_positions or []
+    blank_pages = result.blank_pages or []
 
-    if not mark_positions:
+    if not mark_positions and not blank_pages:
         # Nothing to annotate
         result.pdf_status = 'skipped'
         result.save(update_fields=['pdf_status'])
-        logger.info(f'Evaluation {evaluation_id}: no mark positions, skipped.')
+        logger.info(f'Evaluation {evaluation_id}: no mark positions or blank pages, skipped.')
         return
 
     # ── 3. Run annotate_pdf ─────────────────────────────────────────────────
@@ -142,7 +143,7 @@ def process_pdf_task(evaluation_id: int):
 
         logger.info(
             f'Evaluation {evaluation_id}: generating marked PDF '
-            f'({len(mark_positions)} badges)...'
+            f'({len(mark_positions)} badges, {len(blank_pages)} blank pages)...'
         )
 
         pdf_hash = annotate_pdf(
@@ -150,6 +151,7 @@ def process_pdf_task(evaluation_id: int):
             mark_positions=mark_positions,
             output_pdf_path=output_pdf_path,
             section_results=result.section_results,
+            blank_pages=blank_pages,
         )
 
         marked_pdf_rel = os.path.relpath(output_pdf_path, settings.MEDIA_ROOT)

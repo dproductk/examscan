@@ -53,6 +53,11 @@ class EvaluationResult(models.Model):
     # e.g. "answer_sheets/{bundle_id}/{token}_v2_marked.pdf"
     # The original AnswerSheet.pdf_file is NEVER modified.
 
+    # Page-level blank page tags. These are completely separate from
+    # section_results / mark_positions and never affect scoring.
+    # Example: [1, 3]
+    blank_pages = models.JSONField(default=list, blank=True)
+
     PDF_STATUS_CHOICES = [
         ('pending', 'Pending'),        # Marks saved, PDF generation not yet started
         ('processing', 'Processing'),  # Background worker is generating PDF
