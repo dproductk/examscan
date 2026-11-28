@@ -6,6 +6,8 @@ import { getEvaluation, submitEvaluation, saveDraft, verifyHighScore, correctCri
 import { getCriticalAssessmentStatus } from '../../api/moderation'
 import { getMarkingSchemes } from '../../api/markingSchemes'
 import { API_BASE_URL } from '../../api/config'
+import { formatBadgeLabel, getPartStableId, computeEvaluationScore } from '../../utils/scoring'
+import { nextMarkValue, previousMarkValue, clickMarkValue } from '../../utils/marking'
 import PDFViewer from '../../components/PDFViewer'
 import QuestionMarkRow from '../../components/QuestionMarkRow'
 import LoadingSpinner from '../../components/LoadingSpinner'
@@ -16,6 +18,103 @@ const FLAG_REASONS = [
   { value: 'Missing Pages', label: 'Missing Pages' },
   { value: 'Other',         label: 'Other' },
 ]
+
+function populatePlacementsFromSaved(evalDataOrPositions, schemeObj) {
+  if (!schemeObj?.sections) return {}
+
+  const markPositions = Array.isArray(evalDataOrPositions)
+    ? evalDataOrPositions
+    : (evalDataOrPositions?.mark_positions || [])
+  const sectionResults = Array.isArray(evalDataOrPositions)
+    ? []
+    : (evalDataOrPositions?.section_results || [])
+
+  const tempQuestions = []
+  schemeObj.sections.forEach((q, qIdx) => {
+    q.sub_questions?.forEach((sq, sqIdx) => {
+      sq.parts?.forEach((p, pIdx) => {
+        const stableId = getPartStableId(qIdx, sqIdx, pIdx, p)
+        const badgeLabel = formatBadgeLabel(q.name, sq.name, p.name)
+        tempQuestions.push({
+          qIdx,
+          sqIdx,
+          pIdx,
+          stableId,
+          legacyKey: `${q.name}_${sq.name}_${p.name}`,
+          badgeLabel,
+          label: `${q.name} · ${sq.name} · ${p.name}`,
+          qName: q.name,
+          sqName: sq.name,
+          pName: p.name,
+        })
+      })
+    })
+  })
+
+  // 1. Read authoritative marks from section_results (saved marks in DB)
+  const marksMap = {}
+  sectionResults.forEach((q, qIdx) => {
+    q.sub_questions?.forEach((sq, sqIdx) => {
+      sq.parts?.forEach((p, pIdx) => {
+        const val = p.marks_obtained
+        if (val !== null && val !== undefined) {
+          const stableId = p.part_id || getPartStableId(qIdx, sqIdx, pIdx, p)
+          marksMap[stableId] = val
+          marksMap[`${q.name}_${sq.name}_${p.name}`] = val
+          const match = tempQuestions.find(t => t.qName === q.name && t.sqName === sq.name && t.pName === p.name)
+          if (match) marksMap[match.stableId] = val
+        }
+      })
+    })
+  })
+
+  // 2. Read badge geometry from mark_positions
+  const badgeMap = {}
+  markPositions.forEach((pos) => {
+    let matchedId = null
+    // 1. Direct match on part_id or question_id with stableId
+    if (pos.part_id && tempQuestions.some(t => t.stableId === pos.part_id)) {
+      matchedId = pos.part_id
+    } else if (tempQuestions.some(t => t.stableId === pos.question_id)) {
+      matchedId = pos.question_id
+    } else {
+      // 2. Strict single match for legacy identifiers
+      const matches = tempQuestions.filter(t => t.legacyKey === pos.question_id || t.badgeLabel === pos.question_id || t.label === pos.question_id)
+      if (matches.length === 1) {
+        matchedId = matches[0].stableId
+      } else {
+        matchedId = null // Ambiguous: do not guess!
+      }
+    }
+
+    if (matchedId) {
+      badgeMap[matchedId] = pos
+    }
+  })
+
+  // 3. Populate placements for all parts that have either a mark or a badge
+  const populated = {}
+  tempQuestions.forEach((t) => {
+    const markVal = marksMap[t.stableId] ?? marksMap[t.legacyKey]
+    const badge = badgeMap[t.stableId]
+
+    if (markVal !== undefined || badge !== undefined) {
+      const finalVal = markVal !== undefined ? markVal : badge?.value
+      if (finalVal !== null && finalVal !== undefined) {
+        populated[t.stableId] = {
+          value:    finalVal,
+          page:     badge?.page ?? 1,
+          xPercent: badge ? badge.x_percent : null,
+          yPercent: badge ? badge.y_percent : null,
+          label:    badge?.label || t.badgeLabel,
+          isExtra:  Boolean(badge?.is_extra),
+        }
+      }
+    }
+  })
+
+  return populated
+}
 
 function EvaluationScreen() {
   const { id } = useParams()
@@ -41,9 +140,11 @@ function EvaluationScreen() {
   // ── Click-to-mark state ───────────────────────────────────────────────────
   const [activeQuestionId, setActiveQuestionId] = useState(null)
   const [placements, setPlacements] = useState({})
-  // { [compositeKey]: { value, page, xPercent, yPercent } | null }
+  // { [stableId]: { value, page, xPercent, yPercent, label, isExtra } | null }
   const [showNoQHint, setShowNoQHint] = useState(false)
   const [lastSaved, setLastSaved] = useState(null)
+  const [markingMethod, setMarkingMethod] = useState('increment') // 'increment' | 'quickmark'
+  const [quickMarkState, setQuickMarkState] = useState(null)
 
   // Critical assessment state
   const [assessorSectionResults, setAssessorSectionResults] = useState(null)
@@ -58,17 +159,22 @@ function EvaluationScreen() {
     visiblePageRef.current = page
   }, [])
 
-  // Flatten all question parts from the marking scheme
+  // Flatten all question parts from the marking scheme with collision-proof stable IDs
   const allQuestions = useMemo(() => {
     if (!scheme?.sections) return []
     const qs = []
-    scheme.sections.forEach(q => {
-      q.sub_questions?.forEach(sq => {
-        sq.parts?.forEach(p => {
+    scheme.sections.forEach((q, qIdx) => {
+      q.sub_questions?.forEach((sq, sqIdx) => {
+        sq.parts?.forEach((p, pIdx) => {
+          const stableId = getPartStableId(qIdx, sqIdx, pIdx, p)
+          const badgeLabel = formatBadgeLabel(q.name, sq.name, p.name)
           qs.push({
-            key: `${q.name}_${sq.name}_${p.name}`,
+            key: stableId,
+            stableId,
+            legacyKey: `${q.name}_${sq.name}_${p.name}`,
             label: `${q.name} · ${sq.name} · ${p.name}`,
-            shortLabel: `${sq.name}·${p.name}`,
+            badgeLabel,
+            shortLabel: badgeLabel,
             maxMarks: p.max_marks,
             sectionName: q.name,
             sqName: sq.name,
@@ -77,6 +183,9 @@ function EvaluationScreen() {
             qRuleCount: q.rule_count,
             sqRule: sq.rule,
             sqRuleCount: sq.rule_count,
+            qIdx,
+            sqIdx,
+            pIdx,
           })
         })
       })
@@ -84,12 +193,16 @@ function EvaluationScreen() {
     return qs
   }, [scheme])
 
+  // Live scoring using authoritative client-side logic mirroring backend
+  const scoringResult = useMemo(() => {
+    return computeEvaluationScore(scheme?.sections || [], placements)
+  }, [scheme, placements])
+
   const totalQuestions = allQuestions.length
-  const markedCount = Object.values(placements).filter(p => p !== null && p !== undefined).length
+  const markedCount = Object.values(placements).filter(p => p !== null && p !== undefined && p.value !== null && p.value !== undefined).length
   const unattemptedCount = totalQuestions - markedCount
-  const totalMarks = Object.values(placements)
-    .filter(p => p !== null && p !== undefined)
-    .reduce((sum, p) => sum + p.value, 0)
+  const totalMarks = scoringResult.totalMarks
+  const excludedPartIds = scoringResult.excludedPartIds
 
   // Group questions by section for rendering
   const sectionGroups = useMemo(() => {
@@ -125,11 +238,13 @@ function EvaluationScreen() {
           if (currentSheet) subjectCode = currentSheet.subject_code
         }
 
+        let activeScheme = null
         if (subjectCode) {
           const schemesRes = await getMarkingSchemes({ subject_code: subjectCode })
           const schemes = schemesRes.data.results || schemesRes.data || []
           if (schemes.length > 0) {
-            setScheme(schemes[0])
+            activeScheme = schemes[0]
+            setScheme(activeScheme)
           } else {
             setMessage({ type: 'error', text: `No marking scheme found for subject ${subjectCode}.` })
           }
@@ -138,32 +253,25 @@ function EvaluationScreen() {
         }
 
         // Try to fetch existing evaluation (may have draft badge positions)
+        let existingEval = null
         try {
           const evalRes = await getEvaluation(id, evalRole)
-          const result  = evalRes.data
-          setExistingResult(result)
+          existingEval  = evalRes.data
+          setExistingResult(existingEval)
 
           // Lock the form if the evaluation is final or a marked PDF already exists
-          if (result.is_final || result.marked_pdf_path) {
+          if (existingEval.is_final || existingEval.marked_pdf_path) {
             setIsSubmitted(true)
           }
 
           // If a marked PDF exists, build its URL so we show it instead of original
-          if (result.marked_pdf_path) {
-            setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${result.id}/marked-pdf/`)
+          if (existingEval.marked_pdf_path) {
+            setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${existingEval.id}/marked-pdf/`)
           }
 
-          // ── Pre-populate placements from saved data ───────────────────
-          if (result.mark_positions && result.mark_positions.length > 0) {
-            const populated = {}
-            result.mark_positions.forEach((pos) => {
-              populated[pos.question_id] = {
-                value:    pos.value,
-                page:     pos.page,
-                xPercent: pos.x_percent,
-                yPercent: pos.y_percent,
-              }
-            })
+          // ── Pre-populate placements from saved evaluation data ─────────
+          if (activeScheme) {
+            const populated = populatePlacementsFromSaved(existingEval, activeScheme)
             setPlacements(populated)
           }
         } catch {
@@ -178,14 +286,30 @@ function EvaluationScreen() {
             setAssessorSectionResults(assessorData.section_results)
             setAssessorTotal(assessorData.total_marks)
 
-            // Build flat map of assessor marks per question key for display
+            // Build flat map of assessor marks keyed by stableId, legacyKey, and label
             const marksMap = {}
-            if (assessorData.section_results) {
-              assessorData.section_results.forEach(q => {
-                q.sub_questions?.forEach(sq => {
-                  sq.parts?.forEach(p => {
-                    const key = `${q.name}_${sq.name}_${p.name}`
-                    marksMap[key] = p.marks_obtained
+            if (assessorData.section_results && activeScheme?.sections) {
+              activeScheme.sections.forEach((q, qIdx) => {
+                q.sub_questions?.forEach((sq, sqIdx) => {
+                  sq.parts?.forEach((p, pIdx) => {
+                    const stableId = getPartStableId(qIdx, sqIdx, pIdx, p)
+                    const legacyKey = `${q.name}_${sq.name}_${p.name}`
+                    const dotKey = `${q.name} · ${sq.name} · ${p.name}`
+
+                    // Look up in assessor's section_results
+                    let val = undefined
+                    const aQ = assessorData.section_results.find(x => x.name === q.name)
+                    const aSq = aQ?.sub_questions?.find(x => x.name === sq.name)
+                    const aP = aSq?.parts?.find(x => x.name === p.name || (p.part_id && x.part_id === p.part_id))
+                    if (aP && aP.marks_obtained !== undefined && aP.marks_obtained !== null) {
+                      val = aP.marks_obtained
+                    }
+
+                    if (val !== undefined) {
+                      marksMap[stableId] = val
+                      marksMap[legacyKey] = val
+                      marksMap[dotKey] = val
+                    }
                   })
                 })
               })
@@ -196,16 +320,34 @@ function EvaluationScreen() {
             if (assessorData.marked_pdf_path) {
               setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${assessorData.id}/marked-pdf/`)
             }
-            // Pre-populate placements from assessor's marks if no moderator eval exists
-            if (!existingResult && assessorData.mark_positions?.length > 0) {
-              const populated = {}
-              assessorData.mark_positions.forEach((pos) => {
-                populated[pos.question_id] = {
-                  value: pos.value, page: pos.page,
-                  xPercent: pos.x_percent, yPercent: pos.y_percent,
-                }
-              })
-              setPlacements(populated)
+            // Pre-populate or merge assessor badge positions into placements
+            if (activeScheme) {
+              const assessorPlacements = populatePlacementsFromSaved(assessorData, activeScheme)
+              if (!existingEval) {
+                // No moderator eval yet — use assessor's marks and positions
+                setPlacements(assessorPlacements)
+              } else {
+                // Moderator eval exists — keep moderator's marks but fill in
+                // any missing badge positions from the assessor's stickers
+                setPlacements(prev => {
+                  const merged = { ...prev }
+                  for (const [key, aPlace] of Object.entries(assessorPlacements)) {
+                    if (merged[key] && (merged[key].xPercent === null || merged[key].xPercent === undefined)) {
+                      // Moderator has the mark value but no position — use assessor's position
+                      merged[key] = {
+                        ...merged[key],
+                        page:     aPlace.page ?? merged[key].page,
+                        xPercent: aPlace.xPercent,
+                        yPercent: aPlace.yPercent,
+                      }
+                    } else if (!merged[key] && aPlace) {
+                      // Moderator didn't have this part at all — bring it in from assessor
+                      merged[key] = aPlace
+                    }
+                  }
+                  return merged
+                })
+              }
             }
           } catch { /* no assessor eval */ }
         }
@@ -246,16 +388,23 @@ function EvaluationScreen() {
     }
   }, [allQuestions, activeQuestionId, isSubmitted])
 
+  // Row +/- controls: fine adjustment in half-mark steps.
   const handleIncrement = useCallback((qKey) => {
     const q = allQuestions.find(q => q.key === qKey)
     if (!q) return
     setPlacements(prev => {
       const cur = prev[qKey]
-      if (cur === null || cur === undefined) {
-        return { ...prev, [qKey]: { value: 1, page: visiblePageRef.current, xPercent: 5, yPercent: 10 } }
+      return {
+        ...prev,
+        [qKey]: {
+          ...(cur || {}),
+          value: nextMarkValue(cur?.value, q.maxMarks, 0.5),
+          page: cur?.page ?? visiblePageRef.current,
+          xPercent: cur?.xPercent ?? 5,
+          yPercent: cur?.yPercent ?? 10,
+          label: q.badgeLabel || cur?.label,
+        },
       }
-      if (cur.value >= q.maxMarks) return prev
-      return { ...prev, [qKey]: { ...cur, value: cur.value + 0.5 } }
     })
   }, [allQuestions])
 
@@ -263,10 +412,51 @@ function EvaluationScreen() {
     setPlacements(prev => {
       const cur = prev[qKey]
       if (!cur) return prev
-      if (cur.value <= 0) return prev
-      return { ...prev, [qKey]: { ...cur, value: cur.value - 0.5 } }
+      const value = previousMarkValue(cur.value, 0.5)
+      if (value === cur.value) return prev
+      return { ...prev, [qKey]: { ...cur, value } }
     })
   }, [])
+
+  // Mirrors the row-level lock in correction mode so sticker clicks cannot
+  // bypass a read-only row.
+  const isQuestionLockedForCorrection = useCallback((qKey) => {
+    if (assessmentType !== 'correction' || !correctionInfo?.changed_questions) return false
+    const q = allQuestions.find(x => x.key === qKey)
+    if (!q) return true
+    const changed = correctionInfo.changed_questions
+    return !(
+      changed[q.key] ||
+      changed[q.label] ||
+      changed[q.legacyKey] ||
+      changed[`${q.sectionName}.${q.sqName}.${q.partName}`]
+    )
+  }, [assessmentType, correctionInfo, allQuestions])
+
+  // Sticker click (and right-click): half-mark steps for the Increment method.
+  const handleStickerIncrement = useCallback((qKey) => {
+    if (isQuestionLockedForCorrection(qKey)) return
+    const q = allQuestions.find(q => q.key === qKey)
+    if (!q) return
+    setPlacements(prev => {
+      const cur = prev[qKey]
+      if (!cur) return prev
+      const value = nextMarkValue(cur.value, q.maxMarks, 0.5)
+      if (value === cur.value) return prev
+      return { ...prev, [qKey]: { ...cur, value, label: q.badgeLabel || cur.label } }
+    })
+  }, [allQuestions, isQuestionLockedForCorrection])
+
+  const handleStickerDecrement = useCallback((qKey) => {
+    if (isQuestionLockedForCorrection(qKey)) return
+    setPlacements(prev => {
+      const cur = prev[qKey]
+      if (!cur) return prev
+      const value = previousMarkValue(cur.value, 0.5)
+      if (value === cur.value) return prev
+      return { ...prev, [qKey]: { ...cur, value } }
+    })
+  }, [isQuestionLockedForCorrection])
 
   const handleClear = useCallback((qKey) => {
     setPlacements(prev => {
@@ -274,9 +464,11 @@ function EvaluationScreen() {
       delete next[qKey]
       return next
     })
+    setQuickMarkState(null)
   }, [])
 
   const handleManualInput = useCallback((qKey, value) => {
+    const q = allQuestions.find(q => q.key === qKey)
     setPlacements(prev => {
       const cur = prev[qKey]
       return {
@@ -286,10 +478,11 @@ function EvaluationScreen() {
           page: cur?.page ?? visiblePageRef.current,
           xPercent: cur?.xPercent ?? 5,
           yPercent: cur?.yPercent ?? 10,
+          label: q?.badgeLabel || cur?.label,
         }
       }
     })
-  }, [])
+  }, [allQuestions])
 
   const handleQuestionClick = useCallback((qKey, source) => {
     if (source === 'tab') {
@@ -301,21 +494,107 @@ function EvaluationScreen() {
     }
   }, [allQuestions])
 
-  // PDF click — place or move sticker
-  const handlePdfClick = useCallback((pageNumber, xPct, yPct) => {
+  // PDF click — open the Quick Mark grid, or add/move a sticker (Increment).
+  const handlePdfClick = useCallback((pageNumber, xPct, yPct, mouseEvent) => {
     if (!activeQuestionId) {
       setShowNoQHint(true)
       setTimeout(() => setShowNoQHint(false), 1500)
       return
     }
+    const qInfo = allQuestions.find(q => q.key === activeQuestionId)
+    const existing = placements[activeQuestionId]
+
+    if (markingMethod === 'quickmark') {
+      const viewerEl = document.getElementById('pdf-viewer')
+      const rect = viewerEl ? viewerEl.getBoundingClientRect() : { left: 0, top: 0 }
+
+      setQuickMarkState({
+        questionId: activeQuestionId,
+        maxMarks: qInfo ? qInfo.maxMarks : 5,
+        currentValue: existing?.value ?? null,
+        questionLabel: qInfo?.badgeLabel || activeQuestionId,
+        anchor: {
+          x: (mouseEvent?.clientX || 150) - rect.left,
+          y: (mouseEvent?.clientY || 150) - rect.top,
+        },
+        onSelect: (val) => {
+          setPlacements(prev => ({
+            ...prev,
+            [activeQuestionId]: {
+              ...(prev[activeQuestionId] || { page: pageNumber, xPercent: xPct, yPercent: yPct, label: qInfo?.badgeLabel }),
+              value: val,
+              page: pageNumber,
+              xPercent: xPct,
+              yPercent: yPct,
+              label: qInfo?.badgeLabel,
+            }
+          }))
+          setQuickMarkState(prev => prev ? { ...prev, currentValue: val } : null)
+        },
+        onClose: () => setQuickMarkState(null),
+      })
+      return
+    }
+
+    // Increment method: the first click places 0; every further click adds
+    // 0.5 (capped at max_marks) and places/moves the sticker. Drag a sticker
+    // to reposition it without changing its mark.
+    if (!qInfo) return
+    if (isQuestionLockedForCorrection(activeQuestionId)) return
     setPlacements(prev => {
-      const existing = prev[activeQuestionId]
-      if (existing === null || existing === undefined) {
-        return { ...prev, [activeQuestionId]: { value: 0, page: pageNumber, xPercent: xPct, yPercent: yPct } }
+      const current = prev[activeQuestionId]
+      return {
+        ...prev,
+        [activeQuestionId]: {
+          ...(current || {}),
+          value: clickMarkValue(current?.value, qInfo.maxMarks, 0.5),
+          page: pageNumber,
+          xPercent: xPct,
+          yPercent: yPct,
+          label: qInfo.badgeLabel || current?.label,
+        },
       }
-      return { ...prev, [activeQuestionId]: { ...existing, page: pageNumber, xPercent: xPct, yPercent: yPct } }
     })
-  }, [activeQuestionId])
+  }, [activeQuestionId, allQuestions, markingMethod, placements, isQuestionLockedForCorrection])
+
+  // Sticker click — open the score pad (Quick Mark) or add half a mark
+  // (Increment method). Click bubbling is stopped inside PlacedSticker so the
+  // page does not also receive this click.
+  const handleStickerClick = useCallback((qKey, mouseEvent) => {
+    setActiveQuestionId(qKey)
+    if (markingMethod === 'quickmark') {
+      const qInfo = allQuestions.find(q => q.key === qKey)
+      const existing = placements[qKey]
+      const viewerEl = document.getElementById('pdf-viewer')
+      const rect = viewerEl ? viewerEl.getBoundingClientRect() : { left: 0, top: 0 }
+
+      setQuickMarkState({
+        questionId: qKey,
+        maxMarks: qInfo ? qInfo.maxMarks : 5,
+        currentValue: existing?.value ?? null,
+        questionLabel: qInfo?.badgeLabel || qKey,
+        anchor: {
+          x: (mouseEvent?.clientX || 150) - rect.left,
+          y: (mouseEvent?.clientY || 150) - rect.top,
+        },
+        onSelect: (val) => {
+          setPlacements(prev => ({
+            ...prev,
+            [qKey]: {
+              ...prev[qKey],
+              value: val,
+            }
+          }))
+          setQuickMarkState(prev => prev ? { ...prev, currentValue: val } : null)
+        },
+        onClose: () => setQuickMarkState(null),
+      })
+      return
+    }
+
+    // Increment method: clicking a sticker adds 0.5.
+    handleStickerIncrement(qKey)
+  }, [allQuestions, markingMethod, placements, handleStickerIncrement])
 
   // Sticker move (drag)
   const handleStickerMove = useCallback((qKey, newX, newY) => {
@@ -342,34 +621,42 @@ function EvaluationScreen() {
   /** Convert placements → API payload */
   const buildMarkPositionsPayload = useCallback((pos) => {
     return Object.entries(pos)
-      .filter(([, p]) => p !== null && p !== undefined)
-      .map(([question_id, p]) => ({
-        question_id,
-        value: p.value,
-        page: p.page,
-        x_percent: p.xPercent,
-        y_percent: p.yPercent,
-      }))
-  }, [])
+      .filter(([, p]) => p !== null && p !== undefined && p.value !== null && p.value !== undefined)
+      .map(([question_id, p]) => {
+        const qInfo = allQuestions.find(q => q.key === question_id)
+        const isExtra = excludedPartIds.has(question_id)
+        return {
+          part_id: question_id,
+          question_id,
+          label: p.label || qInfo?.badgeLabel || question_id,
+          value: p.value,
+          page: p.page,
+          x_percent: p.xPercent,
+          y_percent: p.yPercent,
+          is_extra: isExtra,
+        }
+      })
+  }, [allQuestions, excludedPartIds])
 
   /** Build section_results from placements for submit/draft */
   const buildSectionResults = useCallback(() => {
     if (!scheme?.sections) return []
-    return scheme.sections.map(q => ({
+    return scheme.sections.map((q, qIdx) => ({
       name: q.name,
       rule: q.rule,
       rule_count: q.rule_count,
-      sub_questions: q.sub_questions.map(sq => ({
+      sub_questions: (q.sub_questions || []).map((sq, sqIdx) => ({
         name: sq.name,
         rule: sq.rule,
         rule_count: sq.rule_count,
-        parts: sq.parts.map(p => {
-          const key = `${q.name}_${sq.name}_${p.name}`
-          const pl = placements[key]
+        parts: (sq.parts || []).map((p, pIdx) => {
+          const stableId = getPartStableId(qIdx, sqIdx, pIdx, p)
+          const pl = placements[stableId]
           return {
+            part_id: stableId,
             name: p.name,
             max_marks: p.max_marks,
-            marks_obtained: (pl !== null && pl !== undefined) ? pl.value : null,
+            marks_obtained: (pl !== null && pl !== undefined && typeof pl.value === 'number') ? pl.value : null,
           }
         })
       }))
@@ -527,11 +814,20 @@ function EvaluationScreen() {
     )
   }
 
-  // When submitted and a marked PDF exists, show the annotated version.
-  // Otherwise, fallback to the original PDF.
-  const pdfUrl = (assessmentType === 'high_score' && markedPdfUrl) ? markedPdfUrl
-    : (isSubmitted && markedPdfUrl) ? markedPdfUrl
-    : getSheetPdfUrl(id)
+  // High-score moderation must show the assessor's baked/annotated PDF.
+  // For a normal saved evaluation, keep the original PDF and render the same
+  // frontend stickers in read-only mode so the badge style does not change
+  // after saving. Fall back to the annotated PDF only if positions are missing.
+  const hasRenderablePlacements = Object.values(placements).some(
+    (p) => p
+      && p.page !== null && p.page !== undefined
+      && p.xPercent !== null && p.xPercent !== undefined
+      && p.yPercent !== null && p.yPercent !== undefined
+  )
+  const useAnnotatedPdf = Boolean(markedPdfUrl) && (
+    assessmentType === 'high_score' || (isSubmitted && !hasRenderablePlacements)
+  )
+  const pdfUrl = useAnnotatedPdf ? markedPdfUrl : getSheetPdfUrl(id)
 
   return (
     <>
@@ -651,18 +947,25 @@ function EvaluationScreen() {
           <PDFViewer
             url={pdfUrl}
             token={accessToken}
-            placements={(isSubmitted && markedPdfUrl) ? {} : placements}
+            placements={useAnnotatedPdf ? {} : placements}
             activeQuestionId={activeQuestionId}
             allQuestions={allQuestions}
             onPdfClick={isSubmitted ? undefined : handlePdfClick}
             onStickerMove={handleStickerMove}
             onStickerRemove={handleClear}
-            onStickerClick={(qKey) => setActiveQuestionId(qKey)}
-            onStickerIncrement={handleIncrement}
-            onStickerDecrement={handleDecrement}
+            onStickerClick={handleStickerClick}
+            onStickerIncrement={handleStickerIncrement}
+            onStickerDecrement={handleStickerDecrement}
             onVisiblePageChange={handleVisiblePageChange}
             showNoQHint={showNoQHint}
             readOnly={isSubmitted}
+            isQuickMark={markingMethod === 'quickmark'}
+            excludedPartIds={isSubmitted ? (new Set(existingResult?.excluded_part_ids || Array.from(excludedPartIds))) : new Set()}
+            isSubmitted={isSubmitted}
+            quickMarkState={quickMarkState ? {
+              ...quickMarkState,
+              currentValue: placements[quickMarkState.questionId]?.value ?? quickMarkState.currentValue ?? null,
+            } : null}
           />
         </div>
 
@@ -690,6 +993,33 @@ function EvaluationScreen() {
                 <span style={{ fontSize: '14px', fontWeight: 600, color: '#1D9E75' }}>{markedCount} / {totalQuestions}</span>
               </div>
             </div>
+
+            {/* Marking method selector */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '10px' }}>
+              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)' }}>Marking method:</span>
+              <div className="mod-tabs" style={{ padding: '2px' }}>
+                <button
+                  type="button"
+                  className={`mod-tab ${markingMethod === 'increment' ? 'mod-tab-active' : ''}`}
+                  onClick={() => { setMarkingMethod('increment'); setQuickMarkState(null) }}
+                  style={{ padding: '3px 10px', fontSize: '12px', borderRadius: '4px' }}
+                  id="method-increment-btn"
+                  title="First click places 0; each further click adds 0.5. Right-click a sticker to subtract 0.5."
+                >
+                  Increment
+                </button>
+                <button
+                  type="button"
+                  className={`mod-tab ${markingMethod === 'quickmark' ? 'mod-tab-active' : ''}`}
+                  onClick={() => setMarkingMethod('quickmark')}
+                  style={{ padding: '3px 10px', fontSize: '12px', borderRadius: '4px' }}
+                  id="method-quickmark-btn"
+                >
+                  Quick Mark
+                </button>
+              </div>
+            </div>
+
             {lastSaved && (
               <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '3px' }}>
                 · Auto-saved {Math.round((Date.now() - lastSaved.getTime()) / 1000)}s ago
@@ -713,7 +1043,11 @@ function EvaluationScreen() {
           }}>
             <span>
               {activeQuestionId
-                ? `${allQuestions.find(q => q.key === activeQuestionId)?.label || activeQuestionId} — click PDF to place sticker`
+                ? `${allQuestions.find(q => q.key === activeQuestionId)?.label || activeQuestionId} — ${
+                    markingMethod === 'quickmark'
+                      ? 'click PDF to open the score pad'
+                      : 'click PDF to place 0 · click again to add 0.5 · drag to move'
+                  }`
                 : 'Select a question to begin marking'
               }
             </span>
@@ -723,8 +1057,10 @@ function EvaluationScreen() {
           <div style={{ flex: 1, overflowY: 'auto' }}>
             {scheme ? sectionGroups.map(section => {
               const sectionTotal = section.questions.reduce((sum, q) => {
+                const isPartExtra = isSubmitted && (existingResult?.excluded_part_ids ? existingResult.excluded_part_ids.includes(q.key) : excludedPartIds.has(q.key))
+                if (isPartExtra) return sum
                 const p = placements[q.key]
-                return sum + ((p !== null && p !== undefined) ? p.value : 0)
+                return sum + ((p !== null && p !== undefined && typeof p.value === 'number') ? p.value : 0)
               }, 0)
               const sectionMax = section.questions.reduce((sum, q) => sum + q.maxMarks, 0)
 
@@ -749,14 +1085,20 @@ function EvaluationScreen() {
                   {/* Question rows */}
                   {section.questions.map(q => {
                     // Correction mode: lock questions where assessor & moderator agree
-                    const isCorrectionLocked = assessmentType === 'correction' && correctionInfo?.changed_questions
-                      && !correctionInfo.changed_questions[q.label]
-                    const modHint = correctionInfo?.changed_questions?.[q.label]
-                      ? `Moderator gave: ${correctionInfo.changed_questions[q.label].moderator_marks}`
+                    const changedEntry = correctionInfo?.changed_questions && (
+                      correctionInfo.changed_questions[q.key] ||
+                      correctionInfo.changed_questions[q.label] ||
+                      correctionInfo.changed_questions[q.legacyKey] ||
+                      correctionInfo.changed_questions[`${q.sectionName}.${q.sqName}.${q.partName}`]
+                    )
+                    const isCorrectionLocked = assessmentType === 'correction' && correctionInfo?.changed_questions && !changedEntry
+                    const modHint = changedEntry
+                      ? `Moderator gave: ${changedEntry.moderator_marks}`
                       : null
+
                     // High-score mode: show assessor's mark as reference
                     const assessorMark = assessmentType === 'high_score'
-                      ? assessorMarksMap[q.key]
+                      ? (assessorMarksMap[q.key] ?? assessorMarksMap[q.legacyKey] ?? assessorMarksMap[q.label])
                       : undefined
                     const assessorHint = assessorMark !== undefined && assessorMark !== null
                       ? `Assessor: ${assessorMark}`
@@ -764,15 +1106,17 @@ function EvaluationScreen() {
                     const isHighlighted = assessmentType === 'high_score' && assessorSectionResults
                       && placements[q.key] !== undefined
                     const effectiveDisabled = isSubmitted || isCorrectionLocked
+                    const isExtra = Boolean(isSubmitted && (existingResult?.excluded_part_ids ? existingResult.excluded_part_ids.includes(q.key) : excludedPartIds.has(q.key)))
 
                     return (
                       <QuestionMarkRow
                         key={q.key}
                         questionId={q.key}
-                        label={q.label}
+                        label={q.badgeLabel || q.label}
                         maxMarks={q.maxMarks}
                         placement={placements[q.key] ?? null}
                         isActive={activeQuestionId === q.key}
+                        isExtra={isExtra}
                         onClick={effectiveDisabled ? undefined : (src) => handleQuestionClick(q.key, src)}
                         onIncrement={effectiveDisabled ? undefined : () => handleIncrement(q.key)}
                         onDecrement={effectiveDisabled ? undefined : () => handleDecrement(q.key)}
@@ -796,6 +1140,22 @@ function EvaluationScreen() {
           {/* Sticky footer */}
           {scheme && (
             <div style={{ padding: '12px 16px', borderTop: '1px solid var(--border-color)', background: 'var(--bg-secondary)' }}>
+              {isSubmitted && (existingResult?.excluded_part_ids?.length > 0 || excludedPartIds.size > 0) && (
+                <div style={{
+                  padding: '6px 10px',
+                  background: '#FEF3C7',
+                  border: '1px solid #FDE68A',
+                  borderRadius: 'var(--radius-md)',
+                  fontSize: '12px',
+                  color: '#92400E',
+                  fontWeight: 600,
+                  marginBottom: '8px',
+                  textAlign: 'center',
+                }}>
+                  * Extra answer, excluded from total.
+                </div>
+              )}
+
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--text-muted)', marginBottom: '8px' }}>
                 <span>{markedCount} marked</span>
                 <span>{unattemptedCount} unattempted</span>

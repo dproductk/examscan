@@ -25,6 +25,7 @@ export default function QuestionMarkRow({
   disabled = false,
   highlighted = false,
   moderatorHint = null,
+  isExtra = false,
 }) {
   const inputRef = useRef(null)
   const value    = placement?.value ?? null
@@ -43,14 +44,17 @@ export default function QuestionMarkRow({
   // Dot color
   const dotColor = !isMarked ? '#CBD5E0'
                  : isZero    ? '#E24B4A'
+                 : isExtra   ? '#D97706'
                  : '#1D9E75'
 
   // Input style
   const inputBg    = !isMarked ? '#FFFFFF'
                    : isZero    ? '#FCEBEB'
+                   : isExtra   ? '#FEF3C7'
                    : '#EAF3DE'
-  const inputColor = !isMarked ? '#94A3B8'
+  const inputColor = !isMarked ? 'var(--text-muted, #94A3B8)'
                    : isZero    ? '#791F1F'
+                   : isExtra   ? '#92400E'
                    : '#27500A'
 
   const handleKeyDown = (e) => {
@@ -66,8 +70,8 @@ export default function QuestionMarkRow({
 
   const handleInputChange = (e) => {
     if (disabled) return
-    const raw = e.target.value
-    if (raw === '' || raw === '—') {
+    const raw = e.target.value.replace('*', '')
+    if (raw === '' || raw === '—' || raw.toLowerCase() === 'not attempted') {
       onClear?.()
       return
     }
@@ -78,6 +82,10 @@ export default function QuestionMarkRow({
     const rounded = Math.round(parsed * 2) / 2
     onManualInput?.(rounded)
   }
+
+  const formattedDisplay = isMarked
+    ? `${Number(value) % 1 === 0 ? value : Number(value).toFixed(1)}${isExtra ? '*' : ''}`
+    : ''
 
   return (
     <div
@@ -94,9 +102,10 @@ export default function QuestionMarkRow({
         cursor: disabled ? 'default' : 'pointer',
         gap: '10px',
         transition: 'background 0.1s ease',
-        opacity: disabled ? 0.6 : 1,
+        opacity: disabled ? 0.6 : isExtra ? 0.85 : 1,
         pointerEvents: disabled ? 'none' : 'auto',
       }}
+      title={isExtra ? '* Extra answer, excluded from total.' : undefined}
     >
       {/* Status dot */}
       <div style={{
@@ -120,6 +129,11 @@ export default function QuestionMarkRow({
         whiteSpace: 'nowrap',
       }}>
         {label}
+        {isExtra && (
+          <span style={{ fontSize: '11px', color: '#D97706', marginLeft: '6px', fontWeight: 600 }}>
+            * Extra
+          </span>
+        )}
       </span>
 
       {/* Max marks */}
@@ -162,22 +176,20 @@ export default function QuestionMarkRow({
         {/* Value input */}
         <input
           ref={inputRef}
-          type="number"
-          min={0}
-          max={maxMarks}
-          step={0.5}
-          value={isMarked ? value : ''}
-          placeholder="—"
+          type="text"
+          value={formattedDisplay}
+          placeholder="Not attempted"
           onChange={handleInputChange}
           onKeyDown={handleKeyDown}
           onClick={e => e.stopPropagation()}
           readOnly={disabled}
           style={{
-            width: '46px',
+            width: isMarked ? '50px' : '96px',
             height: '30px',
             textAlign: 'center',
-            fontSize: '14px',
-            fontWeight: '700',
+            fontSize: isMarked ? '14px' : '11px',
+            fontStyle: isMarked ? 'normal' : 'italic',
+            fontWeight: isMarked ? '700' : '500',
             border: 'none',
             borderTop: '1px solid var(--border-color)',
             borderBottom: '1px solid var(--border-color)',
@@ -185,10 +197,8 @@ export default function QuestionMarkRow({
             background: inputBg,
             color: inputColor,
             outline: 'none',
-            MozAppearance: 'textfield',
-            WebkitAppearance: 'none',
             fontFamily: 'var(--font-family)',
-            transition: 'background 0.15s ease, color 0.15s ease',
+            transition: 'all 0.15s ease',
           }}
         />
 

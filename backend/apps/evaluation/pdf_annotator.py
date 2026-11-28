@@ -34,38 +34,66 @@ from reportlab.lib.utils import ImageReader
 from pypdf import PdfReader, PdfWriter
 
 
-BADGE_WIDTH  = 44   # points
-BADGE_HEIGHT = 24   # points
-BADGE_RADIUS = 6    # corner radius (points)
-BADGE_COLOR  = HexColor('#E53E3E')
-TEXT_COLOR   = white
-FONT_SIZE    = 11   # points
+BADGE_MIN_WIDTH = 44   # points
+BADGE_HEIGHT    = 22   # points
+BADGE_RADIUS    = 6    # corner radius (points)
+BADGE_COLOR     = HexColor('#E53E3E')
+TEXT_COLOR      = white
+FONT_SIZE       = 10   # points
 
 
-def _draw_badge(c, x_pt, y_pt, value: str):
+def _format_badge_text(badge) -> str:
+    """Format label and score, appending * if extra answer."""
+    if not isinstance(badge, dict):
+        val = badge
+        is_extra = False
+        label = None
+    else:
+        val = badge.get('value', 0)
+        is_extra = badge.get('is_extra', False)
+        label = badge.get('label')
+
+    if isinstance(val, (int, float)):
+        val_str = str(int(val)) if float(val).is_integer() else f"{val:.1f}"
+    else:
+        val_str = str(val)
+
+    if is_extra:
+        val_str += '*'
+
+    if label:
+        return f"{label} · {val_str}"
+    return val_str
+
+
+def _draw_badge(c, x_pt, y_pt, badge, page_w: float = 600, page_h: float = 800):
     """
-    Draw a single red badge centred at (x_pt, y_pt).
-
-    Args:
-        c:     ReportLab Canvas
-        x_pt:  centre-x of badge in points (bottom-left origin)
-        y_pt:  centre-y of badge in points (bottom-left origin)
+    Draw a single red badge centred at (x_pt, y_pt) scaled to fit text.
     """
-    bx = x_pt - BADGE_WIDTH / 2
-    by = y_pt - BADGE_HEIGHT / 2
+    text = _format_badge_text(badge)
+
+    c.setFont('Helvetica-Bold', FONT_SIZE)
+    text_w = c.stringWidth(text, 'Helvetica-Bold', FONT_SIZE)
+    badge_w = max(BADGE_MIN_WIDTH, text_w + 14)
+    badge_h = BADGE_HEIGHT
+
+    # Clamp so badge stays within margins
+    cx = max(badge_w / 2 + 2, min(page_w - badge_w / 2 - 2, x_pt))
+    cy = max(badge_h / 2 + 2, min(page_h - badge_h / 2 - 2, y_pt))
+
+    bx = cx - badge_w / 2
+    by = cy - badge_h / 2
 
     # Filled red rounded rectangle
     c.setFillColor(BADGE_COLOR)
-    c.roundRect(bx, by, BADGE_WIDTH, BADGE_HEIGHT, BADGE_RADIUS, fill=1, stroke=0)
+    c.roundRect(bx, by, badge_w, badge_h, BADGE_RADIUS, fill=1, stroke=0)
 
     # White bold text centred in badge
     c.setFillColor(TEXT_COLOR)
-    c.setFont('Helvetica-Bold', FONT_SIZE)
-    text_w = c.stringWidth(str(value), 'Helvetica-Bold', FONT_SIZE)
     c.drawString(
-        bx + (BADGE_WIDTH - text_w) / 2,
-        by + (BADGE_HEIGHT - FONT_SIZE) / 2 + 2,
-        str(value),
+        bx + (badge_w - text_w) / 2,
+        by + (badge_h - FONT_SIZE) / 2 + 2,
+        text,
     )
 
 
@@ -121,11 +149,7 @@ def _build_page_with_badges(page_w, page_h, image_data, badges):
         cx = (badge['x_percent'] / 100.0) * page_w
         cy = page_h - (badge['y_percent'] / 100.0) * page_h
 
-        # Clamp so badge stays fully on-page
-        cx = max(BADGE_WIDTH / 2 + 2, min(page_w - BADGE_WIDTH / 2 - 2, cx))
-        cy = max(BADGE_HEIGHT / 2 + 2, min(page_h - BADGE_HEIGHT / 2 - 2, cy))
-
-        _draw_badge(c, cx, cy, badge['value'])
+        _draw_badge(c, cx, cy, badge, page_w, page_h)
 
     c.save()
     buf.seek(0)
@@ -136,6 +160,7 @@ def annotate_pdf(
     original_pdf_path: str,
     mark_positions: list,
     output_pdf_path: str,
+    section_results: list = None,
 ) -> str:
     """
     Bake red mark badges onto the original PDF and save as a new file.
@@ -150,6 +175,7 @@ def annotate_pdf(
                            Each dict: {question_id, value, page (1-indexed),
                                        x_percent, y_percent}
         output_pdf_path:   Absolute path where the annotated PDF will be saved.
+        section_results:   Optional authoritative section_results from EvaluationResult.
 
     Returns:
         SHA-256 hex digest of the generated PDF bytes (for tamper detection).
@@ -160,11 +186,35 @@ def annotate_pdf(
     if not os.path.exists(original_pdf_path):
         raise FileNotFoundError(f"Original PDF not found: {original_pdf_path}")
 
-    # Group badges by 1-indexed page number
+    # Build authoritative marks lookup if section_results provided
+    part_marks = {}
+    if section_results:
+        from utils.scoring import get_part_stable_id
+        for q_idx, q in enumerate(section_results):
+            q_name = q.get('name', '')
+            for sq_idx, sq in enumerate(q.get('sub_questions', [])):
+                sq_name = sq.get('name', '')
+                for p_idx, p in enumerate(sq.get('parts', [])):
+                    p_name = p.get('name', '')
+                    val = p.get('marks_obtained')
+                    if val is not None:
+                        p_id = p.get('part_id')
+                        if p_id:
+                            part_marks[p_id] = val
+                        stable_id = get_part_stable_id(q_idx, sq_idx, p_idx, p)
+                        part_marks[stable_id] = val
+                        part_marks[f"{q_name}_{sq_name}_{p_name}"] = val
+                        part_marks[f"{q_name}.{sq_name}.{p_name}"] = val
+
+    # Group badges by 1-indexed page number, enriching value from authoritative section_results
     pages_with_badges: dict[int, list] = {}
     for badge in mark_positions:
-        page_no = int(badge.get('page', 1))
-        pages_with_badges.setdefault(page_no, []).append(badge)
+        b_copy = dict(badge)
+        b_id = b_copy.get('part_id') or b_copy.get('question_id')
+        if b_id in part_marks:
+            b_copy['value'] = part_marks[b_id]
+        page_no = int(b_copy.get('page', 1))
+        pages_with_badges.setdefault(page_no, []).append(b_copy)
 
     reader = PdfReader(original_pdf_path)
     writer = PdfWriter()
@@ -199,9 +249,7 @@ def annotate_pdf(
             for badge in pages_with_badges[page_no]:
                 cx = (badge['x_percent'] / 100.0) * page_w
                 cy = page_h - (badge['y_percent'] / 100.0) * page_h
-                cx = max(BADGE_WIDTH / 2 + 2, min(page_w - BADGE_WIDTH / 2 - 2, cx))
-                cy = max(BADGE_HEIGHT / 2 + 2, min(page_h - BADGE_HEIGHT / 2 - 2, cy))
-                _draw_badge(c, cx, cy, badge['value'])
+                _draw_badge(c, cx, cy, badge, page_w, page_h)
             c.save()
             overlay_buf.seek(0)
             overlay_page = PdfReader(overlay_buf).pages[0]

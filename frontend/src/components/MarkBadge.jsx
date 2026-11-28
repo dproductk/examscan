@@ -19,7 +19,9 @@ import { useRef, useCallback } from 'react'
 
 export default function MarkBadge({
   questionId,
+  label = '',
   value,
+  isExtra = false,
   xPercent,
   yPercent,
   currentPage,
@@ -173,9 +175,9 @@ export default function MarkBadge({
         whiteSpace:    'nowrap',
         lineHeight:    '1.4',
       }}
-      title={`${questionId}: ${value} mark(s)${readOnly ? '' : ' — drag to any page'}`}
+      title={`${label ? `${label}: ` : `${questionId}: `}${value} mark(s)${isExtra ? ' (* Extra answer, excluded)' : ''}${readOnly ? '' : ' — drag to any page'}`}
     >
-      {value}
+      {label ? `${label} · ` : ''}{value !== null && value !== undefined ? (Number(value) % 1 === 0 ? value : Number(value).toFixed(1)) : '0'}{isExtra ? '*' : ''}
       {!readOnly && (
         <span
           onMouseDown={(e) => e.stopPropagation()}

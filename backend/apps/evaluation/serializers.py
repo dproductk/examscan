@@ -1,5 +1,6 @@
 from math import ceil
 from rest_framework import serializers
+from utils.scoring import compute_evaluation_score
 from .models import (
     EvaluationResult, BundleAssignment, ModerationSample,
     ModerationPaperStatus, EvaluationRevision, Notification,
@@ -15,6 +16,7 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
     teacher_name = serializers.CharField(source='teacher.full_name', read_only=True)
     answer_sheet_id = serializers.IntegerField(source='answer_sheet.id', read_only=True)
     answer_sheet_status = serializers.CharField(source='answer_sheet.status', read_only=True)
+    excluded_part_ids = serializers.SerializerMethodField()
 
     class Meta:
         model = EvaluationResult
@@ -28,6 +30,7 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             # Badge fields
             'mark_positions', 'marked_pdf_path',
             'pdf_status', 'pdf_error',
+            'excluded_part_ids',
         ]
         read_only_fields = [
             'id', 'submitted_at', 'graded_at', 'last_edited_at',
@@ -35,7 +38,17 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             'marked_pdf_path', 'answer_sheet_status',
             'is_final', 'comparison_locked',
             'pdf_status', 'pdf_error',
+            'excluded_part_ids',
         ]
+
+    def get_excluded_part_ids(self, obj):
+        # Asterisks / extra answer status is only visible after final submission
+        if not getattr(obj, 'is_final', False):
+            return []
+        if hasattr(self, '_excluded_part_ids'):
+            return self._excluded_part_ids
+        res = compute_evaluation_score(obj.section_results or [])
+        return sorted(list(res.get('excluded_part_ids', set())))
 
     def validate_section_results(self, value):
         """Validate marks_obtained for every part using the Q -> SQ -> Part schema."""
@@ -43,28 +56,23 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('section_results must be a non-empty list.')
 
         errors = {}
-        computed_total = 0
 
         for q in value:
             q_name = q.get('name', 'Unknown')
             if 'sub_questions' not in q or not isinstance(q['sub_questions'], list):
                 raise serializers.ValidationError(f'Question "{q_name}" must have a "sub_questions" list.')
 
-            sq_totals = []
             for sq in q['sub_questions']:
                 sq_name = sq.get('name', 'Unknown')
                 if 'parts' not in sq or not isinstance(sq['parts'], list):
                     raise serializers.ValidationError(f'Sub-question "{q_name}{sq_name}" must have a "parts" list.')
 
-                part_totals = []
                 for p in sq['parts']:
                     p_name = p.get('name', '?')
                     max_marks = p.get('max_marks', 0)
                     marks_obtained = p.get('marks_obtained')
 
                     if marks_obtained is None:
-                        # null = unattempted — valid, counts as 0 in total
-                        part_totals.append(0)
                         continue
 
                     if not isinstance(marks_obtained, (int, float)):
@@ -75,37 +83,13 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
                         errors[f'{q_name}{sq_name}.{p_name}'] = [f'must be between 0 and {max_marks}.']
                         continue
 
-                    part_totals.append(marks_obtained)
-
-                # Apply sub-question attempt rule
-                sq_rule = sq.get('rule', 'all')
-                sq_rule_count = sq.get('rule_count')
-                if sq_rule == 'any' and isinstance(sq_rule_count, int) and sq_rule_count > 0:
-                    part_totals.sort(reverse=True)
-                    sq_total = sum(part_totals[:sq_rule_count])
-                else:
-                    sq_total = sum(part_totals)
-
-                sq['obtained_total'] = sq_total
-                sq_totals.append(sq_total)
-
-            # Apply question attempt rule
-            q_rule = q.get('rule', 'all')
-            q_rule_count = q.get('rule_count')
-            if q_rule == 'any' and isinstance(q_rule_count, int) and q_rule_count > 0:
-                sq_totals.sort(reverse=True)
-                q_total = sum(sq_totals[:q_rule_count])
-            else:
-                q_total = sum(sq_totals)
-
-            q['obtained_total'] = q_total
-            computed_total += q_total
-
         if errors:
             raise serializers.ValidationError(errors)
 
-        self._computed_total = ceil(computed_total)
-        return value
+        scoring_res = compute_evaluation_score(value)
+        self._computed_total = scoring_res['total_marks']
+        self._excluded_part_ids = sorted(list(scoring_res['excluded_part_ids']))
+        return scoring_res['section_results']
 
     def create(self, validated_data):
         validated_data['total_marks'] = getattr(self, '_computed_total', 0)

@@ -51,34 +51,28 @@ class MarkingSchemeSerializer(serializers.ModelSerializer):
 
     def _compute_total(self, sections):
         """
-        Computes Result Out Of.
-        Rule for "any X": sorts children by max total and takes top X.
+        Computes Result Out Of using authoritative scoring engine.
+        Treats each part's max_marks as marks_obtained to compute maximum possible score.
         """
-        total = 0
-        for q in sections:
-            sq_totals = []
+        from utils.scoring import compute_evaluation_score
+        max_sections = []
+        for q in (sections or []):
+            q_copy = dict(q)
+            sq_list = []
             for sq in q.get('sub_questions', []):
-                part_totals = [p.get('max_marks', 0) for p in sq.get('parts', [])]
-                
-                sq_rule = sq.get('rule', 'all')
-                sq_rule_count = sq.get('rule_count')
-                
-                if sq_rule == 'any' and isinstance(sq_rule_count, int) and sq_rule_count > 0:
-                    part_totals.sort(reverse=True)
-                    sq_totals.append(sum(part_totals[:sq_rule_count]))
-                else:
-                    sq_totals.append(sum(part_totals))
+                sq_copy = dict(sq)
+                p_list = []
+                for p in sq.get('parts', []):
+                    p_copy = dict(p)
+                    p_copy['marks_obtained'] = p.get('max_marks', 0)
+                    p_list.append(p_copy)
+                sq_copy['parts'] = p_list
+                sq_list.append(sq_copy)
+            q_copy['sub_questions'] = sq_list
+            max_sections.append(q_copy)
 
-            q_rule = q.get('rule', 'all')
-            q_rule_count = q.get('rule_count')
-            
-            if q_rule == 'any' and isinstance(q_rule_count, int) and q_rule_count > 0:
-                sq_totals.sort(reverse=True)
-                total += sum(sq_totals[:q_rule_count])
-            else:
-                total += sum(sq_totals)
-                
-        return total
+        res = compute_evaluation_score(max_sections)
+        return res['total_marks']
 
     def create(self, validated_data):
         validated_data['total_marks'] = self._compute_total(validated_data['sections'])

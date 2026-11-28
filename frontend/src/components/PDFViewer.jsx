@@ -5,6 +5,7 @@ import 'react-pdf/dist/esm/Page/TextLayer.css'
 import LoadingSpinner from './LoadingSpinner'
 import MarkBadge from './MarkBadge'
 import PlacedSticker from './PlacedSticker'
+import QuickMarkGrid from './QuickMarkGrid'
 
 // Set up PDF.js worker
 pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.js`
@@ -31,11 +32,16 @@ pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/b
  */
 function PDFViewer({
   url, token, readOnly,
-  // New click-to-mark props
+  // Click-to-mark props
   placements = {}, activeQuestionId, allQuestions = [],
   onPdfClick, onStickerMove, onStickerRemove, onStickerClick,
   onStickerIncrement, onStickerDecrement,
   onVisiblePageChange, showNoQHint,
+  // Quick Mark & submission status
+  isQuickMark = false,
+  excludedPartIds = new Set(),
+  isSubmitted = false,
+  quickMarkState = null,
   // Legacy props for readOnly badge rendering
   markPositions = {}, onBadgePositionChange, onBadgeRemove,
 }) {
@@ -142,11 +148,11 @@ function PDFViewer({
     return null
   }, [])
 
-  const badgeCount = readOnly ? Object.keys(markPositions).length : Object.keys(placements).length
-  const useNewMode = !readOnly
+  const badgeCount = Object.keys(placements).length || (readOnly ? Object.keys(markPositions).length : 0)
+  const useNewMode = true
 
   return (
-    <div id="pdf-viewer" style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+    <div id="pdf-viewer" style={{ height: '100%', display: 'flex', flexDirection: 'column', position: 'relative' }}>
       {/* Toolbar */}
       <div
         style={{
@@ -219,13 +225,13 @@ function PDFViewer({
               Array.from({ length: numPages }, (_, i) => {
                 const pageNumber = i + 1
 
-                // Stickers for this page (new mode)
-                const pageStickers = useNewMode
-                  ? Object.entries(placements).filter(([, p]) => p !== null && p !== undefined && p.page === pageNumber)
-                  : []
+                // Stickers for this page
+                const pageStickers = Object.entries(placements).filter(
+                  ([, p]) => p !== null && p !== undefined && p.page === pageNumber && p.xPercent !== null && p.yPercent !== null
+                )
 
-                // Legacy badges for readOnly mode
-                const pageBadges = readOnly
+                // Legacy badges for readOnly mode if markPositions passed and no placements
+                const pageBadges = readOnly && pageStickers.length === 0
                   ? Object.entries(markPositions).filter(([, pos]) => pos.page === pageNumber)
                   : []
 
@@ -250,7 +256,7 @@ function PDFViewer({
                       const rect = e.currentTarget.getBoundingClientRect()
                       const xPct = Math.min(93, Math.max(2, ((e.clientX - rect.left) / rect.width) * 100))
                       const yPct = Math.min(95, Math.max(2, ((e.clientY - rect.top) / rect.height) * 100))
-                      onPdfClick(pageNumber, xPct, yPct)
+                      onPdfClick(pageNumber, xPct, yPct, e)
                     } : undefined}
                   >
                     <Page
@@ -265,41 +271,49 @@ function PDFViewer({
                     {pageStickers.map(([qKey, p]) => {
                       const qInfo = allQuestions.find(q => q.key === qKey)
                       const rect = pageRefs.current[pageNumber]?.getBoundingClientRect()
+                      const isExtra = Boolean((isSubmitted || readOnly) && (p.isExtra || excludedPartIds.has(qKey)))
                       return (
                         <PlacedSticker
                           key={qKey}
                           questionId={qKey}
-                          label={qInfo?.shortLabel || qKey}
+                          label={p.label || qInfo?.badgeLabel || qKey}
                           value={p.value}
+                          isExtra={isExtra}
                           xPercent={p.xPercent}
                           yPercent={p.yPercent}
                           pageWidth={rect?.width || 600}
                           pageHeight={rect?.height || 800}
                           isActive={qKey === activeQuestionId}
-                          onMove={onStickerMove}
-                          onRemove={onStickerRemove}
-                          onClick={onStickerClick}
-                          onIncrement={onStickerIncrement}
-                          onDecrement={onStickerDecrement}
+                          isQuickMark={isQuickMark}
+                          onMove={readOnly ? undefined : onStickerMove}
+                          onRemove={readOnly ? undefined : onStickerRemove}
+                          onClick={readOnly ? undefined : onStickerClick}
+                          onIncrement={readOnly ? undefined : onStickerIncrement}
+                          onDecrement={readOnly ? undefined : onStickerDecrement}
                         />
                       )
                     })}
 
                     {/* ReadOnly mode: legacy MarkBadge overlays */}
-                    {pageBadges.map(([questionId, pos]) => (
-                      <MarkBadge
-                        key={questionId}
-                        questionId={questionId}
-                        value={pos.value}
-                        xPercent={pos.xPercent}
-                        yPercent={pos.yPercent}
-                        currentPage={pageNumber}
-                        onPositionChange={onBadgePositionChange}
-                        onRemove={onBadgeRemove}
-                        getPageAtPoint={getPageAtPoint}
-                        readOnly={readOnly}
-                      />
-                    ))}
+                    {pageBadges.map(([questionId, pos]) => {
+                      const qInfo = allQuestions.find(q => q.key === questionId || q.legacyKey === questionId)
+                      return (
+                        <MarkBadge
+                          key={questionId}
+                          questionId={questionId}
+                          label={pos.label || qInfo?.badgeLabel || ''}
+                          value={pos.value}
+                          isExtra={Boolean(pos.is_extra)}
+                          xPercent={pos.xPercent}
+                          yPercent={pos.yPercent}
+                          currentPage={pageNumber}
+                          onPositionChange={onBadgePositionChange}
+                          onRemove={onBadgeRemove}
+                          getPageAtPoint={getPageAtPoint}
+                          readOnly={readOnly}
+                        />
+                      )
+                    })}
 
                     {/* "Select a question first" flash hint */}
                     {showNoQHint && (
@@ -322,6 +336,18 @@ function PDFViewer({
           </Document>
         )}
       </div>
+
+      {/* Quick Mark number grid overlay */}
+      {quickMarkState && (
+        <QuickMarkGrid
+          maxMarks={quickMarkState.maxMarks}
+          currentValue={quickMarkState.currentValue}
+          questionLabel={quickMarkState.questionLabel}
+          anchor={quickMarkState.anchor}
+          onSelect={quickMarkState.onSelect}
+          onClose={quickMarkState.onClose}
+        />
+      )}
     </div>
   )
 }

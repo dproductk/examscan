@@ -149,6 +149,7 @@ def process_pdf_task(evaluation_id: int):
             original_pdf_path=original_pdf_path,
             mark_positions=mark_positions,
             output_pdf_path=output_pdf_path,
+            section_results=result.section_results,
         )
 
         marked_pdf_rel = os.path.relpath(output_pdf_path, settings.MEDIA_ROOT)

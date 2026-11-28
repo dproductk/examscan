@@ -589,12 +589,18 @@ class DownloadMarkedPDFsView(APIView):
                     )
                     continue
 
-                # Compute max marks from section_results
-                max_marks = sum(
-                    q.get('max_marks', 0)
-                    for sec in result.section_results
-                    for q in sec.get('questions', [])
-                )
+                # Compute max marks from marking scheme or section_results
+                max_marks = 0
+                try:
+                    max_marks = subject.marking_scheme.total_marks
+                except Exception:
+                    pass
+
+                if not max_marks and result.section_results:
+                    for sec in result.section_results:
+                        for sq in sec.get('sub_questions', []):
+                            for p in sq.get('parts', []):
+                                max_marks += p.get('max_marks', 0)
 
                 # ── Generate result summary page ──────────────────────────────
                 try:

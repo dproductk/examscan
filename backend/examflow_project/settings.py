@@ -3,6 +3,7 @@ Django settings for examflow_project.
 """
 
 import os
+import sys
 from datetime import timedelta
 from pathlib import Path
 from decouple import config, Csv
@@ -13,7 +14,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Security
 # ──────────────────────────────────────────────
 SECRET_KEY = config('SECRET_KEY')
-DEBUG = config('DEBUG', default=False, cast=bool)
+DEBUG = config('DEBUG', default=False, cast=lambda v: str(v).lower() in ('true', '1', 't', 'yes', 'y'))
 ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='localhost', cast=Csv())
 
 # ──────────────────────────────────────────────
@@ -74,18 +75,26 @@ TEMPLATES = [
 WSGI_APPLICATION = 'examflow_project.wsgi.application'
 
 # ──────────────────────────────────────────────
-# Database — PostgreSQL
+# Database — PostgreSQL (SQLite for testing)
 # ──────────────────────────────────────────────
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': config('DB_NAME', default='examflow'),
-        'USER': config('DB_USER', default='postgres'),
-        'PASSWORD': config('DB_PASSWORD', default=''),
-        'HOST': config('DB_HOST', default='localhost'),
-        'PORT': config('DB_PORT', default='5432'),
+if 'test' in sys.argv:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': ':memory:',
+        }
     }
-}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': config('DB_NAME', default='examflow'),
+            'USER': config('DB_USER', default='postgres'),
+            'PASSWORD': config('DB_PASSWORD', default=''),
+            'HOST': config('DB_HOST', default='localhost'),
+            'PORT': config('DB_PORT', default='5432'),
+        }
+    }
 
 # ──────────────────────────────────────────────
 # Auth

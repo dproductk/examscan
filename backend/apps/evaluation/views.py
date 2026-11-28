@@ -243,6 +243,12 @@ class EvaluationCreateView(APIView):
         )
         serializer.is_valid(raise_exception=True)
 
+        # Set authoritative is_extra flag on mark_positions for final submission
+        excluded_ids = set(getattr(serializer, '_excluded_part_ids', []))
+        for item in mark_positions:
+            p_id = item.get('part_id') or item.get('question_id')
+            item['is_extra'] = (p_id in excluded_ids)
+
         if existing:
             old_data = EvaluationResultSerializer(existing).data
             for field, value in serializer.validated_data.items():
@@ -355,7 +361,40 @@ class EvaluationAmendView(APIView):
         result.total_marks = getattr(serializer, '_computed_total', result.total_marks)
         result.was_amended = True
         result.amended_at = timezone.now()
-        result.save()
+
+        # Synchronize mark_positions with amended values and updated asterisks
+        part_marks = {}
+        for q in result.section_results:
+            for sq in q.get('sub_questions', []):
+                for p in sq.get('parts', []):
+                    p_id = p.get('part_id')
+                    val = p.get('marks_obtained')
+                    if p_id:
+                        part_marks[p_id] = val
+                    q_name = q.get('name', '')
+                    sq_name = sq.get('name', '')
+                    p_name = p.get('name', '')
+                    part_marks[f"{q_name}_{sq_name}_{p_name}"] = val
+
+        excluded_ids = set(getattr(serializer, '_excluded_part_ids', []))
+        amended_positions = []
+        for badge in (result.mark_positions or []):
+            b_copy = dict(badge)
+            b_id = b_copy.get('part_id') or b_copy.get('question_id')
+            if b_id in part_marks and part_marks[b_id] is not None:
+                b_copy['value'] = part_marks[b_id]
+            b_copy['is_extra'] = (b_id in excluded_ids)
+            amended_positions.append(b_copy)
+        result.mark_positions = amended_positions
+
+        # Re-queue marked PDF generation to reflect updated marks and asterisks
+        if result.mark_positions and result.role == 'assessor':
+            result.pdf_status = 'pending'
+            result.save()
+            from .pdf_worker import submit_pdf_task
+            submit_pdf_task(result.pk)
+        else:
+            result.save()
 
         log_action(
             request, 'AMEND_MARKS', 'EvaluationResult', result.pk,
@@ -399,24 +438,26 @@ class SaveEvaluationDraftView(APIView):
         if existing and existing.comparison_locked:
             return Response({'error': 'Evaluation locked.'}, status=400)
 
-        # Compute total
-        from math import ceil as _ceil
-        total = 0
-        for q in (section_results or []):
-            for sq in q.get('sub_questions', []):
-                for p in sq.get('parts', []):
-                    v = p.get('marks_obtained')
-                    if isinstance(v, (int, float)) and v >= 0:
-                        total += v
-        total = _ceil(total)
+        # Compute total using authoritative scoring
+        from utils.scoring import compute_evaluation_score
+        scoring_res = compute_evaluation_score(section_results)
+        total = scoring_res['total_marks']
+        clean_section_results = scoring_res['section_results']
+
+        # Ensure draft badges do not display final asterisk
+        draft_mark_positions = []
+        for pos in mark_positions:
+            p_copy = dict(pos)
+            p_copy['is_extra'] = False
+            draft_mark_positions.append(p_copy)
 
         result, created = EvaluationResult.objects.update_or_create(
             answer_sheet=sheet,
             role=role,
             defaults={
                 'teacher': request.user,
-                'section_results': section_results,
-                'mark_positions': mark_positions,
+                'section_results': clean_section_results,
+                'mark_positions': draft_mark_positions,
                 'total_marks': total,
                 'pdf_version_at_grading': sheet.pdf_version,
             }
@@ -959,20 +1000,56 @@ class VerifyHighScoreView(APIView):
         except EvaluationResult.DoesNotExist:
             return Response({'error': 'No assessor evaluation found.'}, status=400)
 
-        # Build changed_questions diff
-        from .services import _flatten_section_marks
-        assessor_marks = _flatten_section_marks(assessor_eval.section_results)
-        moderator_marks = _flatten_section_marks(section_results)
+        # Build changed_questions diff keyed by part_id and labels for backward compatibility
+        assessor_parts = {}
+        for q_idx, q in enumerate(assessor_eval.section_results or []):
+            q_name = q.get('name', '?')
+            for sq_idx, sq in enumerate(q.get('sub_questions', [])):
+                sq_name = sq.get('name', '?')
+                for p_idx, p in enumerate(sq.get('parts', [])):
+                    p_name = p.get('name', '?')
+                    p_id = p.get('part_id') or f"part_q{q_idx}_sq{sq_idx}_p{p_idx}"
+                    assessor_parts[p_id] = {
+                        'val': p.get('marks_obtained', 0) if p.get('marks_obtained') is not None else 0,
+                        'q_name': q_name, 'sq_name': sq_name, 'p_name': p_name,
+                        'part_id': p_id,
+                    }
+
+        moderator_parts = {}
+        for q_idx, q in enumerate(section_results or []):
+            q_name = q.get('name', '?')
+            for sq_idx, sq in enumerate(q.get('sub_questions', [])):
+                sq_name = sq.get('name', '?')
+                for p_idx, p in enumerate(sq.get('parts', [])):
+                    p_name = p.get('name', '?')
+                    p_id = p.get('part_id') or f"part_q{q_idx}_sq{sq_idx}_p{p_idx}"
+                    moderator_parts[p_id] = {
+                        'val': p.get('marks_obtained', 0) if p.get('marks_obtained') is not None else 0,
+                        'q_name': q_name, 'sq_name': sq_name, 'p_name': p_name,
+                        'part_id': p_id,
+                    }
 
         changed_questions = {}
-        for q_label in set(assessor_marks.keys()) | set(moderator_marks.keys()):
-            a_val = assessor_marks.get(q_label, 0)
-            m_val = moderator_marks.get(q_label, 0)
+        for p_id in set(assessor_parts.keys()) | set(moderator_parts.keys()):
+            a_info = assessor_parts.get(p_id, {})
+            m_info = moderator_parts.get(p_id, {})
+            a_val = a_info.get('val', 0)
+            m_val = m_info.get('val', 0)
             if a_val != m_val:
-                changed_questions[q_label] = {
+                info = m_info or a_info
+                q_n, sq_n, p_n = info['q_name'], info['sq_name'], info['p_name']
+                change_data = {
                     'assessor_marks': a_val,
                     'moderator_marks': m_val,
+                    'part_id': p_id,
+                    'label': f"{q_n} · {sq_n} · {p_n}",
                 }
+                # Key by stable part ID
+                changed_questions[p_id] = change_data
+                # Key by legacy dot notation (Q1.1a.i)
+                changed_questions[f"{q_n}.{sq_n}.{p_n}"] = change_data
+                # Key by frontend label (Q1 · 1a · i)
+                changed_questions[f"{q_n} · {sq_n} · {p_n}"] = change_data
 
         # Create/update moderator EvaluationResult
         moderator_eval, created = EvaluationResult.objects.update_or_create(

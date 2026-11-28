@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { useAuth } from '../../context/AuthContext'
 import { getMarkingSchemes, createMarkingScheme, updateMarkingScheme } from '../../api/markingSchemes'
 import LoadingSpinner from '../../components/LoadingSpinner'
+import { computeEvaluationScore } from '../../utils/scoring'
 
 function SchemeManager() {
   const { user } = useAuth()
@@ -254,46 +255,25 @@ function SchemeManager() {
   // Calculations
   const calculateTotals = () => {
     let totalOnPaper = 0;
-    let resultOutOf = 0;
-    let totalQuestions = questions.length;
+    const totalQuestions = questions.length;
 
-    questions.forEach(q => {
-      let qTotalOnPaper = 0;
-      let sqOuts = [];
-
-      q.sub_questions.forEach(sq => {
-        let sqTotalOnPaper = 0;
-        let pOuts = [];
-
-        sq.parts.forEach(p => {
+    const maxSections = questions.map(q => ({
+      ...q,
+      sub_questions: (q.sub_questions || []).map(sq => ({
+        ...sq,
+        parts: (sq.parts || []).map(p => {
           const marks = parseFloat(p.max_marks) || 0;
-          sqTotalOnPaper += marks;
-          pOuts.push(marks);
-        });
+          totalOnPaper += marks;
+          return {
+            ...p,
+            marks_obtained: marks,
+          };
+        }),
+      })),
+    }));
 
-        qTotalOnPaper += sqTotalOnPaper;
-
-        let sqResult = 0;
-        if (sq.rule === 'any' && parseInt(sq.rule_count) > 0) {
-          pOuts.sort((a, b) => b - a);
-          sqResult = pOuts.slice(0, parseInt(sq.rule_count)).reduce((sum, val) => sum + val, 0);
-        } else {
-          sqResult = sqTotalOnPaper;
-        }
-        sqOuts.push(sqResult);
-      });
-
-      totalOnPaper += qTotalOnPaper;
-
-      let qResult = 0;
-      if (q.rule === 'any' && parseInt(q.rule_count) > 0) {
-        sqOuts.sort((a, b) => b - a);
-        qResult = sqOuts.slice(0, parseInt(q.rule_count)).reduce((sum, val) => sum + val, 0);
-      } else {
-        qResult = sqOuts.reduce((sum, val) => sum + val, 0);
-      }
-      resultOutOf += qResult;
-    });
+    const scoringResult = computeEvaluationScore(maxSections);
+    const resultOutOf = scoringResult.totalMarks;
 
     return {
       totalOnPaper,
