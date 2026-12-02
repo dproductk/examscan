@@ -1,7 +1,9 @@
+from copy import deepcopy
 import hashlib
 import os
 
 from django.conf import settings
+from django.db import transaction
 from django.http import FileResponse
 from django.utils import timezone
 from rest_framework import status, generics
@@ -14,14 +16,16 @@ from apps.scanning.models import MarkingScheme, AnswerSheet, Subject, Bundle
 from apps.scanning.serializers import MarkingSchemeSerializer
 from apps.audit.models import AuditLog
 from utils.audit_helper import log_action
+from utils.scoring import compute_evaluation_score, get_part_stable_id
 from .models import (
     EvaluationResult, BundleAssignment, ModerationSample,
-    ModerationPaperStatus, Notification,
+    ModerationPaperStatus, Notification, EvaluationVersion, QCFlag,
 )
 from .serializers import (
     EvaluationResultSerializer, BundleAssignmentSerializer,
     ModerationPaperStatusSerializer, NotificationSerializer,
-    BundleAssignmentSummarySerializer,
+    BundleAssignmentSummarySerializer, EvaluationVersionSerializer,
+    QCFlagSerializer,
 )
 from . import services
 
@@ -511,10 +515,24 @@ class MarkedPDFView(APIView):
             if not (assignment and request.user == assignment.moderator):
                 return Response({'error': 'Forbidden.'}, status=403)
 
-        if not result.marked_pdf_path:
+        pdf_rel_path = result.marked_pdf_path
+        version_param = request.query_params.get('version')
+        if version_param:
+            try:
+                ver_num = int(version_param)
+                ver_obj = EvaluationVersion.objects.filter(
+                    evaluation=result, version_number=ver_num
+                ).first()
+                if not ver_obj or not ver_obj.marked_pdf_path:
+                    return Response({'error': f'Marked PDF for version {ver_num} not found.'}, status=404)
+                pdf_rel_path = ver_obj.marked_pdf_path
+            except (TypeError, ValueError):
+                return Response({'error': 'Invalid version parameter.'}, status=400)
+
+        if not pdf_rel_path:
             return Response({'error': 'Marked PDF not yet generated.'}, status=404)
 
-        full_path = os.path.join(settings.MEDIA_ROOT, result.marked_pdf_path)
+        full_path = os.path.join(settings.MEDIA_ROOT, pdf_rel_path)
         if not os.path.exists(full_path):
             return Response({'error': 'Marked PDF file not found on disk.'}, status=404)
 
@@ -1074,17 +1092,23 @@ class VerifyHighScoreView(APIView):
                 changed_questions[f"{q_n} · {sq_n} · {p_n}"] = change_data
 
         # Create/update moderator EvaluationResult
+        moderator_defaults = {
+            'teacher': request.user,
+            'section_results': section_results,
+            'total_marks': total,
+            'pdf_version_at_grading': sheet.pdf_version,
+            'is_final': True,
+            'pdf_status': 'skipped',  # no PDF for moderator verification
+        }
+        if 'blank_pages' in request.data:
+            moderator_defaults['blank_pages'] = _clean_blank_pages(request.data.get('blank_pages'))
+        if 'mark_positions' in request.data and isinstance(request.data.get('mark_positions'), list):
+            moderator_defaults['mark_positions'] = request.data.get('mark_positions')
+
         moderator_eval, created = EvaluationResult.objects.update_or_create(
             answer_sheet=sheet,
             role='moderator',
-            defaults={
-                'teacher': request.user,
-                'section_results': section_results,
-                'total_marks': total,
-                'pdf_version_at_grading': sheet.pdf_version,
-                'is_final': True,
-                'pdf_status': 'skipped',  # no PDF for moderator verification
-            },
+            defaults=moderator_defaults,
         )
 
         # Create/update CriticalAssessmentVerification
@@ -1258,4 +1282,568 @@ class CorrectCriticalMarksView(APIView):
         return Response({
             'status': 'corrected',
             'total_marks': total,
+        })
+
+
+
+# ─────────────────────────────────────────────────────────
+# Question-level Quality Check (QC)
+# ─────────────────────────────────────────────────────────
+
+def _ensure_evaluation_version(evaluation, created_by=None, reason='Submitted evaluation'):
+    """Create an immutable EvaluationVersion snapshot if one does not exist for evaluation.version."""
+    ver_obj, _ = EvaluationVersion.objects.get_or_create(
+        evaluation=evaluation,
+        version_number=evaluation.version or 1,
+        defaults={
+            'section_results': deepcopy(evaluation.section_results or []),
+            'mark_positions': deepcopy(evaluation.mark_positions or []),
+            'blank_pages': list(evaluation.blank_pages or []),
+            'total_marks': evaluation.total_marks or 0,
+            'marked_pdf_path': evaluation.marked_pdf_path,
+            'created_by': created_by or evaluation.teacher,
+            'reason': reason,
+        },
+    )
+    return ver_obj
+
+
+def _format_qc_label(q_name, sq_name, p_name):
+    q_str = str(q_name or '').strip()
+    sq_str = str(sq_name or '').strip()
+    p_str = str(p_name or '').strip()
+
+    if sq_str and q_str and sq_str.lower().startswith(q_str.lower()) and len(sq_str) > len(q_str):
+        sq_str = sq_str[len(q_str):].strip()
+
+    def _wrap(val):
+        if not val:
+            return ''
+        if val.startswith('(') and val.endswith(')'):
+            return val
+        return f'({val})'
+
+    if not sq_str and not p_str:
+        return q_str
+    if not p_str:
+        return f'{q_str}{_wrap(sq_str)}'
+    return f'{q_str}{_wrap(sq_str)}{_wrap(p_str)}'
+
+
+def _extract_saved_parts(section_results):
+    """Extract ordered part metadata keyed by stable part_id from saved section_results."""
+    parts_list = []
+    parts_by_id = {}
+    for q_idx, q in enumerate(section_results or []):
+        q_name = q.get('name', '')
+        for sq_idx, sq in enumerate(q.get('sub_questions', [])):
+            sq_name = sq.get('name', '')
+            for p_idx, p in enumerate(sq.get('parts', [])):
+                p_name = p.get('name', '')
+                pid = p.get('part_id') or get_part_stable_id(q_idx, sq_idx, p_idx, p)
+                entry = {
+                    'question_id': pid,
+                    'display_label': _format_qc_label(q_name, sq_name, p_name),
+                    'section_name': q_name,
+                    'sq_name': sq_name,
+                    'part_name': p_name,
+                    'max_marks': p.get('max_marks', 0),
+                    'marks_obtained': p.get('marks_obtained'),
+                    'is_extra': bool(p.get('is_extra', False)),
+                }
+                parts_list.append(entry)
+                parts_by_id[pid] = entry
+    return parts_list, parts_by_id
+
+
+def _marks_equal(a, b):
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return abs(float(a) - float(b)) < 1e-6
+
+
+def _build_part_alias_map(section_results):
+    """Map part_id, stable_id, legacy Q_SQ_P keys, and display_label to canonical question_id."""
+    aliases = {}
+    for q_idx, q in enumerate(section_results or []):
+        q_name = q.get('name', '')
+        for sq_idx, sq in enumerate(q.get('sub_questions', [])):
+            sq_name = sq.get('name', '')
+            for p_idx, p in enumerate(sq.get('parts', [])):
+                p_name = p.get('name', '')
+                pid = p.get('part_id') or get_part_stable_id(q_idx, sq_idx, p_idx, p)
+                aliases[pid] = pid
+                aliases[get_part_stable_id(q_idx, sq_idx, p_idx, p)] = pid
+                aliases[f'{q_name}_{sq_name}_{p_name}'] = pid
+                aliases[_format_qc_label(q_name, sq_name, p_name)] = pid
+    return aliases
+
+
+def _normalize_badges_by_part(mark_positions, alias_map=None):
+    """Group mark_positions by canonical part_id/question_id for strict unflagged-badge comparison."""
+    grouped = {}
+    aliases = alias_map or {}
+    for pos in (mark_positions or []):
+        if not isinstance(pos, dict):
+            continue
+        raw_pid = pos.get('part_id') or pos.get('question_id')
+        if not raw_pid:
+            continue
+        pid = aliases.get(str(raw_pid), str(raw_pid))
+        x_val = pos.get('x_percent') if 'x_percent' in pos else pos.get('xPercent')
+        y_val = pos.get('y_percent') if 'y_percent' in pos else pos.get('yPercent')
+        val = pos.get('value')
+        norm = (
+            pos.get('page'),
+            None if x_val is None else round(float(x_val), 4),
+            None if y_val is None else round(float(y_val), 4),
+            None if val is None else round(float(val), 4),
+        )
+        grouped.setdefault(pid, []).append(norm)
+    return grouped
+
+
+class QCPaperListView(APIView):
+    """GET /api/evaluations/qc/papers/ — Exam Dept lists submitted papers for QC."""
+    permission_classes = [IsExamDept]
+
+    def get(self, request):
+        qs = (
+            EvaluationResult.objects
+            .filter(is_final=True, role='assessor')
+            .select_related('answer_sheet', 'answer_sheet__bundle', 'answer_sheet__bundle__subject', 'teacher')
+            .prefetch_related('qc_flags')
+            .order_by('-submitted_at')
+        )
+        bundle_id = request.query_params.get('bundle_id')
+        if bundle_id:
+            qs = qs.filter(answer_sheet__bundle_id=bundle_id)
+
+        status_filter = request.query_params.get('status')
+        results = []
+        for ev in qs:
+            flags = list(ev.qc_flags.all())
+            active_count = sum(1 for f in flags if f.status == 'flagged')
+            resolved_count = sum(1 for f in flags if f.status == 'correction_submitted')
+
+            if status_filter == 'flagged' and active_count == 0:
+                continue
+            if status_filter == 'correction_submitted' and (active_count > 0 or resolved_count == 0):
+                continue
+
+            sheet = ev.answer_sheet
+            bundle = sheet.bundle
+            results.append({
+                'evaluation_id': ev.id,
+                'sheet_id': sheet.id,
+                'token': sheet.token,
+                'bundle_id': bundle.id,
+                'bundle_number': bundle.bundle_number,
+                'subject_code': bundle.subject.subject_code if bundle.subject else '',
+                'subject_name': bundle.subject.subject_name if bundle.subject else '',
+                'assessor_id': ev.teacher_id,
+                'assessor_name': ev.teacher.full_name if ev.teacher else '',
+                'total_marks': ev.total_marks,
+                'version': ev.version,
+                'marked_pdf_path': ev.marked_pdf_path,
+                'pdf_status': ev.pdf_status,
+                'submitted_at': ev.submitted_at,
+                'active_flag_count': active_count,
+                'resolved_flag_count': resolved_count,
+                'total_flag_count': len(flags),
+            })
+
+        return Response({'results': results})
+
+
+class QCPaperDetailView(APIView):
+    """GET /api/evaluations/qc/papers/{sheet_id}/ — Exam Dept or original assessor."""
+    permission_classes = [IsTeacherOrExamDept]
+
+    def get(self, request, sheet_id):
+        try:
+            ev = (
+                EvaluationResult.objects
+                .select_related('answer_sheet', 'answer_sheet__bundle', 'answer_sheet__bundle__subject', 'teacher')
+                .get(answer_sheet_id=sheet_id, role='assessor', is_final=True)
+            )
+        except EvaluationResult.DoesNotExist:
+            return Response({'error': 'Submitted assessor evaluation not found for this paper.'}, status=404)
+
+        if request.user.role == 'teacher' and request.user != ev.teacher:
+            return Response({'error': 'Only the original assessor can access QC for this paper.'}, status=403)
+
+        parts_list, _ = _extract_saved_parts(ev.section_results or [])
+        flags = ev.qc_flags.select_related('flagged_by', 'assessor').all()
+        versions = ev.versions.select_related('created_by').all()
+
+        sheet = ev.answer_sheet
+        bundle = sheet.bundle
+        return Response({
+            'evaluation': EvaluationResultSerializer(ev).data,
+            'sheet': {
+                'id': sheet.id,
+                'token': sheet.token,
+                'bundle_id': bundle.id,
+                'bundle_number': bundle.bundle_number,
+                'subject_code': bundle.subject.subject_code if bundle.subject else '',
+                'subject_name': bundle.subject.subject_name if bundle.subject else '',
+                'status': sheet.status,
+            },
+            'parts': parts_list,
+            'flags': QCFlagSerializer(flags, many=True).data,
+            'versions': EvaluationVersionSerializer(versions, many=True).data,
+        })
+
+
+class QCFlagCreateView(APIView):
+    """POST /api/evaluations/qc/papers/{sheet_id}/flag/ — Exam Dept flags specific questions."""
+    permission_classes = [IsExamDept]
+
+    def post(self, request, sheet_id):
+        flags_input = request.data.get('flags')
+        if not isinstance(flags_input, list) or len(flags_input) == 0:
+            return Response({'error': 'Select at least one question/part to flag.'}, status=400)
+
+        with transaction.atomic():
+            try:
+                ev = (
+                    EvaluationResult.objects
+                    .select_for_update()
+                    .select_related('answer_sheet')
+                    .get(answer_sheet_id=sheet_id, role='assessor', is_final=True)
+                )
+            except EvaluationResult.DoesNotExist:
+                return Response({'error': 'Submitted assessor evaluation not found.'}, status=404)
+
+            if not ev.teacher:
+                return Response({'error': 'Original assessor not found on saved evaluation.'}, status=400)
+
+            _, parts_by_id = _extract_saved_parts(ev.section_results or [])
+            existing_active_ids = set(
+                QCFlag.objects.filter(evaluation=ev, status='flagged').values_list('question_id', flat=True)
+            )
+
+            seen_in_req = set()
+            validated_items = []
+            for item in flags_input:
+                if not isinstance(item, dict) or not item.get('question_id'):
+                    return Response({'error': 'Each flag must specify a valid question_id.'}, status=400)
+                qid = str(item['question_id'])
+                if qid not in parts_by_id:
+                    return Response({'error': f'Question "{qid}" does not exist on the saved evaluation.'}, status=400)
+                if qid in seen_in_req:
+                    continue
+                if qid in existing_active_ids:
+                    return Response(
+                        {'error': f'Question {parts_by_id[qid]["display_label"]} is already flagged for correction.'},
+                        status=400,
+                    )
+                seen_in_req.add(qid)
+                validated_items.append((qid, parts_by_id[qid], (item.get('message') or '').strip()))
+
+            source_ver = _ensure_evaluation_version(
+                ev, created_by=ev.teacher, reason='Submitted evaluation snapshot'
+            )
+
+            now_iso = timezone.now().isoformat()
+            created_flags = []
+            for qid, part_info, msg in validated_items:
+                flag = QCFlag.objects.create(
+                    evaluation=ev,
+                    evaluation_version=ev.version,
+                    source_version=source_ver,
+                    question_id=qid,
+                    display_label=part_info['display_label'],
+                    message=msg,
+                    status='flagged',
+                    flagged_by=request.user,
+                    assessor=ev.teacher,
+                    marks_before=part_info['marks_obtained'],
+                    status_history=[{
+                        'status': 'flagged',
+                        'label': 'Flagged for correction',
+                        'at': now_iso,
+                        'by_id': str(request.user.id),
+                        'by_name': request.user.full_name,
+                    }],
+                )
+                created_flags.append(flag)
+
+            log_action(
+                request, 'QC_FLAGGED', 'EvaluationResult', ev.pk,
+                old_value={'version': ev.version, 'total_marks': ev.total_marks},
+                new_value={
+                    'evaluation_version': ev.version,
+                    'sheet_id': ev.answer_sheet_id,
+                    'assessor_id': ev.teacher_id,
+                    'flagged_questions': [
+                        {
+                            'question_id': f.question_id,
+                            'display_label': f.display_label,
+                            'message': f.message,
+                            'marks_before': f.marks_before,
+                        }
+                        for f in created_flags
+                    ],
+                },
+                notes=f'Exam Dept flagged {len(created_flags)} question(s) on Sheet #{ev.answer_sheet_id} (v{ev.version}) for {ev.teacher.full_name}.',
+            )
+
+            labels_str = ', '.join(f.display_label for f in created_flags)
+            Notification.objects.create(
+                recipient=ev.teacher,
+                event_type='QC_FLAGGED',
+                bundle=ev.answer_sheet.bundle,
+                message=f'QC flag raised on paper {ev.answer_sheet.token} ({labels_str}). Please review and submit correction.',
+            )
+
+        return Response({'flags': QCFlagSerializer(created_flags, many=True).data}, status=201)
+
+
+class AssessorQCPapersView(APIView):
+    """GET /api/evaluations/qc/my-papers/ — Original assessor's QC papers."""
+    permission_classes = [IsTeacher]
+
+    def get(self, request):
+        evals = (
+            EvaluationResult.objects
+            .filter(teacher=request.user, role='assessor', is_final=True, qc_flags__isnull=False)
+            .distinct()
+            .select_related('answer_sheet', 'answer_sheet__bundle', 'answer_sheet__bundle__subject')
+            .prefetch_related('qc_flags')
+            .order_by('-last_edited_at')
+        )
+
+        results = []
+        for ev in evals:
+            flags = list(ev.qc_flags.all())
+            active_flags = [f for f in flags if f.status == 'flagged']
+            resolved_flags = [f for f in flags if f.status == 'correction_submitted']
+            sheet = ev.answer_sheet
+            bundle = sheet.bundle
+            results.append({
+                'evaluation_id': ev.id,
+                'sheet_id': sheet.id,
+                'token': sheet.token,
+                'bundle_id': bundle.id,
+                'bundle_number': bundle.bundle_number,
+                'subject_code': bundle.subject.subject_code if bundle.subject else '',
+                'subject_name': bundle.subject.subject_name if bundle.subject else '',
+                'total_marks': ev.total_marks,
+                'version': ev.version,
+                'active_flag_count': len(active_flags),
+                'resolved_flag_count': len(resolved_flags),
+                'flags': QCFlagSerializer(flags, many=True).data,
+            })
+
+        return Response({'results': results})
+
+
+class QCCorrectionSubmitView(APIView):
+    """POST /api/evaluations/qc/papers/{sheet_id}/submit-correction/ — Original assessor submits QC correction."""
+    permission_classes = [IsTeacher]
+
+    def post(self, request, sheet_id):
+        submitted_sections = request.data.get('section_results')
+        if not isinstance(submitted_sections, list) or len(submitted_sections) == 0:
+            return Response({'error': 'section_results is required.'}, status=400)
+
+        has_positions = 'mark_positions' in request.data and request.data.get('mark_positions') is not None
+        submitted_positions = request.data.get('mark_positions')
+        if has_positions and not isinstance(submitted_positions, list):
+            return Response({'error': 'mark_positions must be a list.'}, status=400)
+
+        should_queue_pdf = False
+        eval_id = None
+
+        with transaction.atomic():
+            try:
+                ev = (
+                    EvaluationResult.objects
+                    .select_for_update()
+                    .select_related('answer_sheet')
+                    .get(answer_sheet_id=sheet_id, role='assessor', is_final=True)
+                )
+            except EvaluationResult.DoesNotExist:
+                return Response({'error': 'Submitted evaluation not found.'}, status=404)
+
+            if request.user != ev.teacher:
+                return Response({'error': 'Only the original assessor can submit QC corrections.'}, status=403)
+
+            active_flags = list(
+                QCFlag.objects.select_for_update().filter(evaluation=ev, status='flagged')
+            )
+            if not active_flags:
+                return Response({'error': 'No active QC flags pending correction.'}, status=400)
+
+            if 'blank_pages' in request.data:
+                if _clean_blank_pages(request.data.get('blank_pages')) != _clean_blank_pages(ev.blank_pages or []):
+                    return Response({'error': 'Blank page tags cannot be modified during QC correction.'}, status=400)
+
+            flagged_ids = {f.question_id for f in active_flags}
+            _, saved_by_id = _extract_saved_parts(ev.section_results or [])
+            _, sub_by_id = _extract_saved_parts(submitted_sections)
+
+            if set(sub_by_id.keys()) != set(saved_by_id.keys()):
+                return Response({'error': 'Submitted questions do not match the saved evaluation.'}, status=400)
+
+            # Enforce mark restrictions on all unflagged parts + validate flagged values
+            for pid, saved_part in saved_by_id.items():
+                sub_part = sub_by_id[pid]
+                if pid not in flagged_ids:
+                    if not _marks_equal(saved_part['marks_obtained'], sub_part['marks_obtained']):
+                        return Response(
+                            {'error': f'Question {saved_part["display_label"]} is not flagged for QC correction and cannot be modified.'},
+                            status=400,
+                        )
+                else:
+                    val = sub_part['marks_obtained']
+                    if val is not None:
+                        if isinstance(val, bool) or not isinstance(val, (int, float)):
+                            return Response({'error': f'Invalid mark for {saved_part["display_label"]}.'}, status=400)
+                        if val < 0 or val > saved_part['max_marks']:
+                            return Response(
+                                {'error': f'Marks for {saved_part["display_label"]} must be between 0 and {saved_part["max_marks"]}.'},
+                                status=400,
+                            )
+
+            # Enforce badge restrictions on unflagged parts
+            alias_map = _build_part_alias_map(ev.section_results or [])
+            saved_positions = list(ev.mark_positions or [])
+            if has_positions:
+                saved_badges = _normalize_badges_by_part(saved_positions, alias_map)
+                sub_badges = _normalize_badges_by_part(submitted_positions, alias_map)
+                for pid in (set(saved_badges.keys()) | set(sub_badges.keys())) - flagged_ids:
+                    if saved_badges.get(pid, []) != sub_badges.get(pid, []):
+                        return Response(
+                            {'error': f'Badge for unflagged question ({pid}) cannot be modified.'},
+                            status=400,
+                        )
+
+            # Snapshot the previous version before mutating
+            _ensure_evaluation_version(ev, created_by=ev.teacher, reason='Submitted evaluation snapshot')
+            services.create_evaluation_revision(ev, request.user, reason='QC correction')
+
+            # Build new section_results copying untouched marks from saved version
+            new_sections = deepcopy(ev.section_results or [])
+            for q_idx, q in enumerate(new_sections):
+                for sq_idx, sq in enumerate(q.get('sub_questions', [])):
+                    for p_idx, p in enumerate(sq.get('parts', [])):
+                        pid = p.get('part_id') or get_part_stable_id(q_idx, sq_idx, p_idx, p)
+                        if pid in flagged_ids:
+                            p['marks_obtained'] = sub_by_id[pid]['marks_obtained']
+
+            scoring_res = compute_evaluation_score(new_sections)
+            clean_sections = scoring_res['section_results']
+            new_total = scoring_res['total_marks']
+            excluded_ids = scoring_res['excluded_part_ids']
+
+            # Build new mark_positions copying untouched badges verbatim
+            if has_positions:
+                untouched_badges = [
+                    deepcopy(pos) for pos in saved_positions
+                    if alias_map.get(str(pos.get('part_id') or pos.get('question_id')), str(pos.get('part_id') or pos.get('question_id'))) not in flagged_ids
+                ]
+                flagged_badges = [
+                    deepcopy(pos) for pos in submitted_positions
+                    if alias_map.get(str(pos.get('part_id') or pos.get('question_id')), str(pos.get('part_id') or pos.get('question_id'))) in flagged_ids
+                ]
+                new_positions = untouched_badges + flagged_badges
+            else:
+                new_positions = deepcopy(saved_positions)
+                for pos in new_positions:
+                    raw_pid = pos.get('part_id') or pos.get('question_id')
+                    pid = alias_map.get(str(raw_pid), str(raw_pid))
+                    if pid in flagged_ids:
+                        pos['value'] = sub_by_id[pid]['marks_obtained']
+
+            for pos in new_positions:
+                raw_pid = pos.get('part_id') or pos.get('question_id')
+                pid = alias_map.get(str(raw_pid), str(raw_pid))
+                pos['is_extra'] = (pid in excluded_ids)
+
+            old_version = ev.version or 1
+            old_total = ev.total_marks
+            old_pdf_path = ev.marked_pdf_path
+
+            ev.version = old_version + 1
+            ev.section_results = clean_sections
+            ev.mark_positions = new_positions
+            ev.total_marks = new_total
+            ev.is_final = True
+            should_queue_pdf = bool(new_positions or ev.blank_pages)
+            ev.pdf_status = 'pending' if should_queue_pdf else 'skipped'
+            ev.save()
+            eval_id = ev.pk
+
+            # Snapshot the newly created corrected version
+            EvaluationVersion.objects.create(
+                evaluation=ev,
+                version_number=ev.version,
+                section_results=deepcopy(clean_sections),
+                mark_positions=deepcopy(new_positions),
+                blank_pages=list(ev.blank_pages or []),
+                total_marks=new_total,
+                marked_pdf_path=None if should_queue_pdf else ev.marked_pdf_path,
+                created_by=request.user,
+                reason='QC correction',
+            )
+
+            now = timezone.now()
+            now_iso = now.isoformat()
+            flag_audit_details = []
+            for flag in active_flags:
+                new_mark = sub_by_id[flag.question_id]['marks_obtained']
+                history = list(flag.status_history or [])
+                history.append({
+                    'status': 'correction_submitted',
+                    'label': 'Correction submitted',
+                    'at': now_iso,
+                    'by_id': str(request.user.id),
+                    'by_name': request.user.full_name,
+                    'marks_after': new_mark,
+                    'correction_version': ev.version,
+                })
+                flag.status = 'correction_submitted'
+                flag.marks_after = new_mark
+                flag.correction_evaluation = ev
+                flag.correction_version = ev.version
+                flag.resolved_at = now
+                flag.status_history = history
+                flag.save()
+                flag_audit_details.append({
+                    'flag_id': flag.id,
+                    'question_id': flag.question_id,
+                    'display_label': flag.display_label,
+                    'marks_before': flag.marks_before,
+                    'marks_after': new_mark,
+                })
+
+            log_action(
+                request, 'QC_CORRECTED', 'EvaluationResult', ev.pk,
+                old_value={
+                    'version': old_version,
+                    'total_marks': old_total,
+                    'marked_pdf_path': old_pdf_path,
+                },
+                new_value={
+                    'version': ev.version,
+                    'total_marks': new_total,
+                    'corrections': flag_audit_details,
+                },
+                notes=f'QC correction v{old_version} -> v{ev.version} by {request.user.full_name}. Total: {old_total} -> {new_total}.',
+            )
+
+        if should_queue_pdf and eval_id:
+            from .pdf_worker import submit_pdf_task
+            submit_pdf_task(eval_id)
+
+        ev.refresh_from_db()
+        return Response({
+            'status': 'correction_submitted',
+            'evaluation': EvaluationResultSerializer(ev).data,
+            'flags': QCFlagSerializer(active_flags, many=True).data,
         })

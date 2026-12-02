@@ -2,7 +2,10 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useParams, useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../../context/AuthContext'
 import { getSheetPdfUrl, flagSheet } from '../../api/answerSheets'
-import { getEvaluation, submitEvaluation, saveDraft, verifyHighScore, correctCriticalMarks } from '../../api/evaluations'
+import {
+  getEvaluation, submitEvaluation, saveDraft, verifyHighScore,
+  correctCriticalMarks, getPdfStatus, getQCPaperDetail, submitQCCorrection,
+} from '../../api/evaluations'
 import { getCriticalAssessmentStatus } from '../../api/moderation'
 import { getMarkingSchemes } from '../../api/markingSchemes'
 import { API_BASE_URL } from '../../api/config'
@@ -160,12 +163,25 @@ function EvaluationScreen() {
   const [assessorTotal, setAssessorTotal] = useState(null)
   const [changedQuestions, setChangedQuestions] = useState({})
   const [correctionInfo, setCorrectionInfo] = useState(null) // { changed_questions } from verification
+  const [qcFlags, setQcFlags] = useState([])
 
   // Track visible PDF page
   const visiblePageRef = useRef(1)
   const handleVisiblePageChange = useCallback((page) => {
     visiblePageRef.current = page
   }, [])
+
+  // PDF generation poll — cleared on unmount / re-evaluate
+  const pdfPollRef = useRef(null)
+  const stopPdfPoll = useCallback(() => {
+    if (pdfPollRef.current) {
+      clearInterval(pdfPollRef.current)
+      pdfPollRef.current = null
+    }
+  }, [])
+
+  // Clear poll on unmount
+  useEffect(() => stopPdfPoll, [stopPdfPoll])
 
   // One-time "minimum reached" notice, scoped to the current paper.
   const minimumNoticeRef = useRef(createMinimumNotice(null))
@@ -354,7 +370,11 @@ function EvaluationScreen() {
                 setBlankPages(Array.isArray(assessorData.blank_pages) ? assessorData.blank_pages : [])
               } else {
                 // Moderator eval exists — keep moderator's marks but fill in
-                // any missing badge positions from the assessor's stickers
+                // any missing badge positions from the assessor's stickers.
+                // Preserve moderator's blank_pages if present, otherwise fall back to assessor's.
+                if (!existingEval.blank_pages || existingEval.blank_pages.length === 0) {
+                  setBlankPages(Array.isArray(assessorData.blank_pages) ? assessorData.blank_pages : [])
+                }
                 setPlacements(prev => {
                   const merged = { ...prev }
                   for (const [key, aPlace] of Object.entries(assessorPlacements)) {
@@ -376,6 +396,25 @@ function EvaluationScreen() {
               }
             }
           } catch { /* no assessor eval */ }
+        }
+
+        // QC Correction mode: load QC paper detail & active flags
+        if (assessmentType === 'qc') {
+          const qcRes = await getQCPaperDetail(id)
+          const qcData = qcRes.data
+          const qcEval = qcData.evaluation
+          const flagsList = qcData.flags || []
+          setExistingResult(qcEval)
+          setQcFlags(flagsList)
+          if (activeScheme) {
+            setPlacements(populatePlacementsFromSaved(qcEval, activeScheme))
+          }
+          setBlankPages(Array.isArray(qcEval.blank_pages) ? qcEval.blank_pages : [])
+          const hasActiveFlags = flagsList.some(f => f.status === 'flagged')
+          setIsSubmitted(!hasActiveFlags)
+          if (qcEval.marked_pdf_path) {
+            setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${qcEval.id}/marked-pdf/`)
+          }
         }
 
         // Correction mode: load verification info
@@ -485,9 +524,27 @@ function EvaluationScreen() {
     })
   }, [])
 
-  // Mirrors the row-level lock in correction mode so sticker clicks cannot
+  const activeQcFlagIds = useMemo(
+    () => new Set((qcFlags || []).filter(f => f.status === 'flagged').map(f => f.question_id)),
+    [qcFlags]
+  )
+
+  const qcFlagsByQuestion = useMemo(() => {
+    const map = {}
+    for (const f of qcFlags || []) {
+      if (!map[f.question_id] || f.status === 'flagged') {
+        map[f.question_id] = f
+      }
+    }
+    return map
+  }, [qcFlags])
+
+  // Mirrors the row-level lock in correction & QC modes so sticker clicks cannot
   // bypass a read-only row.
   const isQuestionLockedForCorrection = useCallback((qKey) => {
+    if (assessmentType === 'qc') {
+      return !activeQcFlagIds.has(qKey)
+    }
     if (assessmentType !== 'correction' || !correctionInfo?.changed_questions) return false
     const q = allQuestions.find(x => x.key === qKey)
     if (!q) return true
@@ -498,7 +555,7 @@ function EvaluationScreen() {
       changed[q.legacyKey] ||
       changed[`${q.sectionName}.${q.sqName}.${q.partName}`]
     )
-  }, [assessmentType, correctionInfo, allQuestions])
+  }, [assessmentType, activeQcFlagIds, correctionInfo, allQuestions])
 
   // Sticker click (and right-click): half-mark steps for the Increment method.
   const handleStickerIncrement = useCallback((qKey) => {
@@ -526,13 +583,14 @@ function EvaluationScreen() {
   }, [isQuestionLockedForCorrection])
 
   const handleClear = useCallback((qKey) => {
+    if (isQuestionLockedForCorrection(qKey)) return
     setPlacements(prev => {
       const next = { ...prev }
       delete next[qKey]
       return next
     })
     setQuickMarkState(null)
-  }, [])
+  }, [isQuestionLockedForCorrection])
 
   const handleManualInput = useCallback((qKey, value) => {
     const q = allQuestions.find(q => q.key === qKey)
@@ -635,6 +693,7 @@ function EvaluationScreen() {
   // (Increment method). Click bubbling is stopped inside PlacedSticker so the
   // page does not also receive this click.
   const handleStickerClick = useCallback((qKey, mouseEvent) => {
+    if (isQuestionLockedForCorrection(qKey)) return
     setActiveQuestionId(qKey)
     if (markingMethod === 'quickmark') {
       const qInfo = allQuestions.find(q => q.key === qKey)
@@ -672,11 +731,12 @@ function EvaluationScreen() {
 
   // Sticker move (drag)
   const handleStickerMove = useCallback((qKey, newX, newY) => {
+    if (isQuestionLockedForCorrection(qKey)) return
     setPlacements(prev => ({
       ...prev,
       [qKey]: { ...prev[qKey], xPercent: newX, yPercent: newY }
     }))
-  }, [])
+  }, [isQuestionLockedForCorrection])
 
   // Toggle page-level blank tag (does not affect marks/scoring)
   const handleToggleBlankPage = useCallback((pageNum) => {
@@ -831,7 +891,11 @@ function EvaluationScreen() {
 
       if (assessmentType === 'high_score' && evalRole === 'moderator') {
         // High-score verification submit
-        res = await verifyHighScore(parseInt(id), { section_results: sectionResults })
+        res = await verifyHighScore(parseInt(id), {
+          section_results: sectionResults,
+          mark_positions: buildMarkPositionsPayload(placements),
+          blank_pages: blankPages,
+        })
         setMessage({ type: 'success', text: `✓ Verification submitted! Total: ${res.data.total_marks}` })
         setTimeout(() => navigate('/teacher/dashboard'), 1500)
         return
@@ -846,6 +910,36 @@ function EvaluationScreen() {
         })
         setMessage({ type: 'success', text: `✓ Correction submitted! Total: ${res.data.total_marks}` })
         setTimeout(() => navigate('/teacher/dashboard'), 1500)
+        return
+      }
+
+      if (assessmentType === 'qc') {
+        res = await submitQCCorrection(parseInt(id), {
+          section_results: sectionResults,
+          mark_positions: buildMarkPositionsPayload(placements),
+        })
+        const updatedEval = res.data.evaluation
+        setExistingResult(updatedEval)
+        setQcFlags(res.data.flags || [])
+        setIsSubmitted(true)
+        setQuickMarkState(null)
+        setMessage({ type: 'success', text: `✓ QC Correction submitted! Total: ${updatedEval.total_marks} marks.` })
+        if (updatedEval.id && updatedEval.pdf_status === 'pending') {
+          stopPdfPoll()
+          pdfPollRef.current = setInterval(async () => {
+            try {
+              const { data } = await getPdfStatus(updatedEval.id)
+              if (data.pdf_status === 'completed' && data.marked_pdf_path) {
+                setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${updatedEval.id}/marked-pdf/`)
+                stopPdfPoll()
+              } else if (data.pdf_status === 'failed' || data.pdf_status === 'skipped') {
+                stopPdfPoll()
+              }
+            } catch {
+              stopPdfPoll()
+            }
+          }, 3000)
+        }
         return
       }
 
@@ -876,6 +970,25 @@ function EvaluationScreen() {
         setExistingResult(result)
         setIsSubmitted(true)
         setMessage({ type: 'success', text: `✓ Evaluation submitted! Total: ${totalMarks} marks.` })
+        // Start polling for the annotated PDF (blank page stamps + badges)
+        if (result.id && result.pdf_status === 'pending') {
+          stopPdfPoll()
+          pdfPollRef.current = setInterval(async () => {
+            try {
+              const { data } = await getPdfStatus(result.id)
+              if (data.pdf_status === 'completed' && data.marked_pdf_path) {
+                setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${result.id}/marked-pdf/`)
+                stopPdfPoll()
+              } else if (data.pdf_status === 'failed' || data.pdf_status === 'skipped') {
+                stopPdfPoll()
+              }
+            } catch {
+              stopPdfPoll()
+            }
+          }, 3000)
+        } else if (result.id && result.marked_pdf_path) {
+          setMarkedPdfUrl(`${API_BASE_URL}/api/evaluations/${result.id}/marked-pdf/`)
+        }
       }
     } catch (err) {
       const errData = err.response?.data
@@ -898,7 +1011,8 @@ function EvaluationScreen() {
     setIsSubmitted(false)
     setMarkedPdfUrl(null)   // revert to original PDF while re-evaluating
     setMessage({ type: '', text: '' })
-  }, [])
+    stopPdfPoll()
+  }, [stopPdfPoll])
 
   // ── Flag ──────────────────────────────────────────────────────────────────
   const handleFlag = async () => {
@@ -933,8 +1047,11 @@ function EvaluationScreen() {
       && p.xPercent !== null && p.xPercent !== undefined
       && p.yPercent !== null && p.yPercent !== undefined
   )
-  const useAnnotatedPdf = Boolean(markedPdfUrl) && (
-    assessmentType === 'high_score' || (isSubmitted && !hasRenderablePlacements)
+  // Render the original PDF with read-only frontend stickers + blank page overlays
+  // so badges keep their exact question numbers and styling after submission.
+  // Fall back to the baked annotated PDF only when positions are missing.
+  const useAnnotatedPdf = Boolean(markedPdfUrl) && !hasRenderablePlacements && (
+    assessmentType === 'high_score' || isSubmitted
   )
   const pdfUrl = useAnnotatedPdf ? markedPdfUrl : getSheetPdfUrl(id)
 
@@ -964,6 +1081,7 @@ function EvaluationScreen() {
           <span className="logo" style={{ fontSize: '1.25rem', fontWeight: 800 }}>
             {assessmentType === 'high_score' ? '⚡ High-Score Verification'
               : assessmentType === 'correction' ? '🔧 Critical Correction'
+              : assessmentType === 'qc' ? '🔎 QC Correction'
               : evalRole === 'moderator' ? '🔍 Moderation Mode' : 'Evaluation Mode'}
           </span>
         </div>
@@ -1075,7 +1193,7 @@ function EvaluationScreen() {
             excludedPartIds={isSubmitted ? (new Set(existingResult?.excluded_part_ids || Array.from(excludedPartIds))) : new Set()}
             isSubmitted={isSubmitted}
             blankPages={blankPages}
-            onToggleBlankPage={isSubmitted ? undefined : handleToggleBlankPage}
+            onToggleBlankPage={(isSubmitted || assessmentType === 'qc') ? undefined : handleToggleBlankPage}
             onBlankPageBlocked={(pg) => setMessage({ type: 'error', text: `Page ${pg} is marked blank — unmark it before placing marks.` })}
             quickMarkState={quickMarkState ? {
               ...quickMarkState,
@@ -1197,7 +1315,31 @@ function EvaluationScreen() {
                     </span>
                   </div>
 
-                  {/* Question rows */}
+                  {/* QC Flag Banner */}
+          {assessmentType === 'qc' && qcFlags.length > 0 && (
+            <div style={{
+              padding: '10px 16px',
+              background: activeQcFlagIds.size > 0 ? '#FFFBEB' : '#F0FDF4',
+              borderBottom: `1px solid ${activeQcFlagIds.size > 0 ? '#FCD34D' : '#86EFAC'}`,
+              fontSize: '12.5px',
+              color: activeQcFlagIds.size > 0 ? '#92400E' : '#166534',
+            }}>
+              <div style={{ fontWeight: 700, marginBottom: '4px' }}>
+                {activeQcFlagIds.size > 0
+                  ? `🔎 QC Correction: ${activeQcFlagIds.size} flagged question(s) unlocked`
+                  : '✓ All QC corrections submitted (locked)'}
+              </div>
+              {qcFlags.map((f) => (
+                <div key={f.id} style={{ marginTop: '2px' }}>
+                  • <strong>{f.display_label}</strong>
+                  {f.message ? `: "${f.message}"` : ' (no message)'}
+                  {f.status === 'correction_submitted' ? ` — Corrected (${f.marks_before ?? '—'} → ${f.marks_after ?? '—'})` : ''}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Question rows */}
                   {section.questions.map(q => {
                     // Correction mode: lock questions where assessor & moderator agree
                     const changedEntry = correctionInfo?.changed_questions && (
@@ -1207,6 +1349,11 @@ function EvaluationScreen() {
                       correctionInfo.changed_questions[`${q.sectionName}.${q.sqName}.${q.partName}`]
                     )
                     const isCorrectionLocked = assessmentType === 'correction' && correctionInfo?.changed_questions && !changedEntry
+                    const isQcLocked = assessmentType === 'qc' && !activeQcFlagIds.has(q.key)
+                    const qcFlagEntry = assessmentType === 'qc' ? qcFlagsByQuestion[q.key] : null
+                    const qcHint = qcFlagEntry
+                      ? (qcFlagEntry.message ? `QC: ${qcFlagEntry.message}` : `QC: ${qcFlagEntry.status_display}`)
+                      : null
                     const modHint = changedEntry
                       ? `Moderator gave: ${changedEntry.moderator_marks}`
                       : null
@@ -1220,7 +1367,7 @@ function EvaluationScreen() {
                       : (assessmentType === 'high_score' ? 'Assessor: —' : null)
                     const isHighlighted = assessmentType === 'high_score' && assessorSectionResults
                       && placements[q.key] !== undefined
-                    const effectiveDisabled = isSubmitted || isCorrectionLocked
+                    const effectiveDisabled = isSubmitted || isCorrectionLocked || isQcLocked
                     const isExtra = Boolean(isSubmitted && (existingResult?.excluded_part_ids ? existingResult.excluded_part_ids.includes(q.key) : excludedPartIds.has(q.key)))
 
                     return (
@@ -1238,8 +1385,8 @@ function EvaluationScreen() {
                         onClear={effectiveDisabled ? undefined : () => handleClear(q.key)}
                         onManualInput={effectiveDisabled ? undefined : (v) => handleManualInput(q.key, v)}
                         disabled={effectiveDisabled}
-                        moderatorHint={modHint || assessorHint}
-                        highlighted={!!modHint}
+                        moderatorHint={qcHint || modHint || assessorHint}
+                        highlighted={Boolean(modHint || (qcFlagEntry && qcFlagEntry.status === 'flagged'))}
                       />
                     )
                   })}
@@ -1294,9 +1441,11 @@ function EvaluationScreen() {
                     background: 'linear-gradient(135deg, #22c55e, #16a34a)', color: '#fff',
                     fontWeight: 700, fontSize: '15px', borderRadius: 'var(--radius-md)',
                   }}>✓ Submitted</div>
-                  <button className="btn btn-secondary" style={{ width: '100%' }} onClick={handleReEvaluate}>
-                    🔄 Re-Evaluate
-                  </button>
+                  {assessmentType !== 'qc' && (
+                    <button className="btn btn-secondary" style={{ width: '100%' }} onClick={handleReEvaluate}>
+                      🔄 Re-Evaluate
+                    </button>
+                  )}
                 </div>
               ) : (
                 <button
@@ -1305,7 +1454,7 @@ function EvaluationScreen() {
                   style={{
                     width: '100%', padding: '12px',
                     background: (markedCount > 0 || blankPages.length > 0)
-                      ? (assessmentType === 'high_score' || assessmentType === 'correction' ? '#D97706' : '#1D9E75')
+                      ? (assessmentType === 'high_score' || assessmentType === 'correction' || assessmentType === 'qc' ? '#D97706' : '#1D9E75')
                       : 'var(--bg-primary)',
                     color: (markedCount > 0 || blankPages.length > 0) ? '#fff' : 'var(--text-muted)',
                     border: 'none', borderRadius: 'var(--radius-md)',
@@ -1315,7 +1464,7 @@ function EvaluationScreen() {
                 >
                   {submitting ? 'Submitting...'
                     : assessmentType === 'high_score' ? 'Submit Verification'
-                    : assessmentType === 'correction' ? 'Submit Correction'
+                    : (assessmentType === 'correction' || assessmentType === 'qc') ? 'Submit Correction'
                     : pendingQueue.filter(qid => qid !== parseInt(id)).length === 0 && pendingQueue.length > 0
                       ? 'Submit & Finish'
                       : pendingQueue.length > 0 ? 'Submit & Next →' : 'Submit Evaluation'}

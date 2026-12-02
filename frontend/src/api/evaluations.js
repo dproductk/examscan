@@ -21,3 +21,19 @@ export const verifyHighScore = (sheetId, data) =>
 
 export const correctCriticalMarks = (sheetId, data) =>
   axiosInstance.post(`/api/evaluations/${sheetId}/correct-critical-marks/`, data)
+
+// Question-level Quality Check (QC)
+export const getQCPapers = (params) =>
+  axiosInstance.get('/api/evaluations/qc/papers/', { params })
+
+export const getQCPaperDetail = (sheetId) =>
+  axiosInstance.get(`/api/evaluations/qc/papers/${sheetId}/`)
+
+export const createQCFlags = (sheetId, data) =>
+  axiosInstance.post(`/api/evaluations/qc/papers/${sheetId}/flag/`, data)
+
+export const getMyQCPapers = () =>
+  axiosInstance.get('/api/evaluations/qc/my-papers/')
+
+export const submitQCCorrection = (sheetId, data) =>
+  axiosInstance.post(`/api/evaluations/qc/papers/${sheetId}/submit-correction/`, data)

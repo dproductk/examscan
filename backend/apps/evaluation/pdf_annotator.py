@@ -35,7 +35,7 @@ from pypdf import PdfReader, PdfWriter
 
 
 BADGE_MIN_WIDTH = 44   # points
-BADGE_HEIGHT    = 22   # points
+BADGE_HEIGHT    = 24   # points
 BADGE_RADIUS    = 6    # corner radius (points)
 BADGE_COLOR     = HexColor('#E53E3E')
 TEXT_COLOR      = white
@@ -74,7 +74,7 @@ def _draw_badge(c, x_pt, y_pt, badge, page_w: float = 600, page_h: float = 800):
 
     c.setFont('Helvetica-Bold', FONT_SIZE)
     text_w = c.stringWidth(text, 'Helvetica-Bold', FONT_SIZE)
-    badge_w = max(BADGE_MIN_WIDTH, text_w + 14)
+    badge_w = max(BADGE_MIN_WIDTH, text_w + 18)
     badge_h = BADGE_HEIGHT
 
     # Clamp so badge stays within margins

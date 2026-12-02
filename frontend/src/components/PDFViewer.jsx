@@ -52,6 +52,7 @@ function PDFViewer({
   blankPages = [],
   onToggleBlankPage,
   onBlankPageBlocked,
+  readOnlyHint = 'read-only — click Re-Evaluate to edit',
   // Legacy props for readOnly badge rendering
   markPositions = {}, onBadgePositionChange, onBadgeRemove,
 }) {
@@ -223,7 +224,7 @@ function PDFViewer({
           <span>🟢</span>
           <span>
             <strong>{badgeCount}</strong> mark badge{badgeCount > 1 ? 's' : ''} placed
-            &nbsp;·&nbsp; <strong>read-only</strong> — click Re-Evaluate to edit
+            {readOnlyHint ? <>&nbsp;·&nbsp; <strong>{readOnlyHint}</strong></> : null}
           </span>
         </div>
       )}

@@ -33,6 +33,9 @@ class AuditLog(models.Model):
         ('CRIT_VERIFIED', 'Critical Verified'),
         ('CRIT_COMPARISON', 'Critical Comparison'),
         ('CRIT_CORRECTED', 'Critical Corrected'),
+        # Question-level Quality Check (QC)
+        ('QC_FLAGGED', 'QC Question Flagged'),
+        ('QC_CORRECTED', 'QC Correction Submitted'),
     ]
 
     action_type = models.CharField(max_length=30, choices=ACTION_CHOICES)

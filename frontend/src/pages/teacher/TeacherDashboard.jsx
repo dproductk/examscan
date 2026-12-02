@@ -9,6 +9,7 @@ import {
   triggerCriticalAssessment, getCriticalAssessmentStatus,
   requestCriticalComparison,
 } from '../../api/moderation'
+import { getMyQCPapers } from '../../api/evaluations'
 import StatusBadge from '../../components/StatusBadge'
 import LoadingSpinner from '../../components/LoadingSpinner'
 
@@ -20,6 +21,7 @@ function TeacherDashboard() {
   const [activeTab, setActiveTab] = useState('assessment')
   const [assessmentBundles, setAssessmentBundles] = useState([])
   const [moderationBundles, setModerationBundles] = useState([])
+  const [qcPapers, setQcPapers] = useState([])
   const [sheets, setSheets] = useState([])
   const [loading, setLoading] = useState(true)
   const [expandedBundle, setExpandedBundle] = useState(null)
@@ -58,10 +60,11 @@ function TeacherDashboard() {
   const fetchData = async () => {
     setLoading(true)
     try {
-      const [sheetsRes, assessRes, modRes] = await Promise.all([
+      const [sheetsRes, assessRes, modRes, qcRes] = await Promise.all([
         getAnswerSheets(),
         getAssessmentBundles(),
         getModerationBundles(),
+        getMyQCPapers().catch(() => ({ data: { results: [] } })),
       ])
       setSheets(sheetsRes.data.results || sheetsRes.data)
       
@@ -70,6 +73,7 @@ function TeacherDashboard() {
       
       setAssessmentBundles(assessData)
       setModerationBundles(modData)
+      setQcPapers(qcRes.data?.results || [])
 
       // Preload moderation statuses so card data is visible before expanding
       const bundlesToLoad = [...assessData.filter(b => b.moderation_assignment), ...modData]
@@ -333,10 +337,168 @@ function TeacherDashboard() {
             🔍 Moderation Bundles
             {moderationBundles.length > 0 && <span className="mod-tab-count">{moderationBundles.length}</span>}
           </button>
+          <button
+            className={`mod-tab ${activeTab === 'qc' ? 'mod-tab-active' : ''}`}
+            onClick={() => { setActiveTab('qc'); setExpandedBundle(null) }}
+          >
+            🔎 Quality Check (QC)
+            {qcPapers.filter(p => p.active_flag_count > 0).length > 0 && (
+              <span className="mod-tab-count" style={{ background: '#DC2626', color: '#fff' }}>
+                {qcPapers.filter(p => p.active_flag_count > 0).length}
+              </span>
+            )}
+          </button>
         </div>
 
         {loading ? (
           <LoadingSpinner message="Loading assigned bundles..." />
+        ) : activeTab === 'qc' ? (
+          <div className="table-container" style={{ borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+            {qcPapers.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '3rem 1.5rem', color: 'var(--text-muted)' }}>
+                No Quality Check flags assigned to you.
+              </div>
+            ) : (() => {
+              const qcBundles = Object.values(
+                qcPapers.reduce((acc, paper) => {
+                  if (!acc[paper.bundle_id]) {
+                    acc[paper.bundle_id] = {
+                      bundle_id: paper.bundle_id,
+                      bundle_number: paper.bundle_number,
+                      subject_name: paper.subject_name,
+                      subject_code: paper.subject_code,
+                      papers: [],
+                      activeCount: 0,
+                    }
+                  }
+                  acc[paper.bundle_id].papers.push(paper)
+                  if (paper.active_flag_count > 0) acc[paper.bundle_id].activeCount += 1
+                  return acc
+                }, {})
+              )
+              return (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Bundle #</th>
+                      <th>Subject</th>
+                      <th>QC Papers</th>
+                      <th>Status</th>
+                      <th style={{ textAlign: 'right' }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {qcBundles.map((bundle) => {
+                      const isExpanded = expandedBundle === `qc-${bundle.bundle_id}`
+                      return (
+                        <React.Fragment key={bundle.bundle_id}>
+                          <tr
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => setExpandedBundle(isExpanded ? null : `qc-${bundle.bundle_id}`)}
+                          >
+                            <td style={{ fontWeight: 700 }}>#{bundle.bundle_number}</td>
+                            <td>
+                              <div style={{ fontWeight: 500 }}>{bundle.subject_name}</div>
+                              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{bundle.subject_code}</div>
+                            </td>
+                            <td style={{ fontWeight: 600 }}>{bundle.papers.length} paper{bundle.papers.length === 1 ? '' : 's'}</td>
+                            <td>
+                              {bundle.activeCount > 0 ? (
+                                <span className="badge badge-flagged">
+                                  {bundle.activeCount} paper{bundle.activeCount === 1 ? '' : 's'} need correction
+                                </span>
+                              ) : (
+                                <span className="badge badge-completed">All corrections submitted</span>
+                              )}
+                            </td>
+                            <td style={{ textAlign: 'right' }}>
+                              <button
+                                className={`btn btn-sm ${isExpanded ? 'btn-primary' : 'btn-secondary'}`}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setExpandedBundle(isExpanded ? null : `qc-${bundle.bundle_id}`)
+                                }}
+                              >
+                                {isExpanded ? 'Hide Papers ▴' : 'View Papers ▾'}
+                              </button>
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr>
+                              <td colSpan={5} style={{ padding: '1rem 1.25rem', background: 'var(--bg-primary)' }}>
+                                <table style={{ margin: 0, background: 'var(--background-secondary)', borderRadius: '8px', overflow: 'hidden' }}>
+                                  <thead>
+                                    <tr style={{ background: 'var(--border-color)' }}>
+                                      <th style={{ padding: '0.65rem 1rem' }}>Paper Token</th>
+                                      <th style={{ padding: '0.65rem 1rem' }}>Flagged Questions</th>
+                                      <th style={{ padding: '0.65rem 1rem' }}>Total</th>
+                                      <th style={{ padding: '0.65rem 1rem' }}>Status</th>
+                                      <th style={{ padding: '0.65rem 1rem', textAlign: 'right' }}>Action</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {bundle.papers.map((paper) => (
+                                      <tr key={paper.sheet_id}>
+                                        <td style={{ padding: '0.65rem 1rem', fontWeight: 600 }}><code>{paper.token}</code></td>
+                                        <td style={{ padding: '0.65rem 1rem' }}>
+                                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                            {(paper.flags || []).map((f) => (
+                                              <div key={f.id} style={{ fontSize: '0.82rem' }}>
+                                                <strong>{f.display_label}</strong>
+                                                {f.message ? ` — "${f.message}"` : ''}
+                                                <span style={{
+                                                  marginLeft: '6px',
+                                                  fontSize: '0.72rem',
+                                                  padding: '1px 6px',
+                                                  borderRadius: '999px',
+                                                  background: f.status === 'flagged' ? '#FEE2E2' : '#DCFCE7',
+                                                  color: f.status === 'flagged' ? '#991B1B' : '#166534',
+                                                  fontWeight: 600,
+                                                }}>
+                                                  {f.status_display}
+                                                </span>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        </td>
+                                        <td style={{ padding: '0.65rem 1rem', fontWeight: 600 }}>{paper.total_marks} (v{paper.version})</td>
+                                        <td style={{ padding: '0.65rem 1rem' }}>
+                                          {paper.active_flag_count > 0 ? (
+                                            <span className="badge badge-flagged">Flagged for correction</span>
+                                          ) : (
+                                            <span className="badge badge-completed">Correction submitted</span>
+                                          )}
+                                        </td>
+                                        <td style={{ padding: '0.65rem 1rem', textAlign: 'right' }}>
+                                          <button
+                                            className={`btn btn-sm ${paper.active_flag_count > 0 ? 'btn-primary' : 'btn-secondary'}`}
+                                            onClick={() => navigate(`/teacher/evaluate/${paper.sheet_id}`, {
+                                              state: {
+                                                subjectCode: paper.subject_code,
+                                                role: 'assessor',
+                                                assessmentType: 'qc',
+                                                isCompleted: paper.active_flag_count === 0,
+                                              },
+                                            })}
+                                          >
+                                            {paper.active_flag_count > 0 ? 'Correct Marks →' : 'View Paper'}
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              )
+            })()}
+          </div>
         ) : (
           <div className="table-container" style={{ borderRadius: '12px', border: '1px solid var(--border-color)' }}>
             <table>

@@ -136,13 +136,19 @@ def process_pdf_task(evaluation_id: int):
     # ── 3. Run annotate_pdf ─────────────────────────────────────────────────
     try:
         original_pdf_path = sheet.pdf_file.path
+        version_num = getattr(result, 'version', 1) or 1
+        pdf_filename = (
+            f'{sheet.token}_v2_marked.pdf'
+            if version_num <= 1
+            else f'{sheet.token}_v2_marked_v{version_num}.pdf'
+        )
         output_pdf_path = os.path.join(
             settings.MEDIA_ROOT, 'answer_sheets',
-            str(sheet.bundle_id), f'{sheet.token}_v2_marked.pdf',
+            str(sheet.bundle_id), pdf_filename,
         )
 
         logger.info(
-            f'Evaluation {evaluation_id}: generating marked PDF '
+            f'Evaluation {evaluation_id} (v{version_num}): generating marked PDF '
             f'({len(mark_positions)} badges, {len(blank_pages)} blank pages)...'
         )
 
@@ -156,11 +162,16 @@ def process_pdf_task(evaluation_id: int):
 
         marked_pdf_rel = os.path.relpath(output_pdf_path, settings.MEDIA_ROOT)
 
-        # ── 4. Update result ────────────────────────────────────────────────
+        # ── 4. Update result & version snapshot ─────────────────────────────
         result.marked_pdf_path = marked_pdf_rel
         result.pdf_status = 'completed'
         result.pdf_error = ''
         result.save(update_fields=['marked_pdf_path', 'pdf_status', 'pdf_error'])
+
+        from .models import EvaluationVersion
+        EvaluationVersion.objects.filter(
+            evaluation=result, version_number=version_num
+        ).update(marked_pdf_path=marked_pdf_rel)
 
         logger.info(
             f'Evaluation {evaluation_id}: marked PDF complete. '

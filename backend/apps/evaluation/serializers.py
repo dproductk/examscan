@@ -4,7 +4,7 @@ from utils.scoring import compute_evaluation_score
 from .models import (
     EvaluationResult, BundleAssignment, ModerationSample,
     ModerationPaperStatus, EvaluationRevision, Notification,
-    CriticalAssessmentVerification,
+    CriticalAssessmentVerification, EvaluationVersion, QCFlag,
 )
 
 
@@ -23,7 +23,7 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'answer_sheet', 'answer_sheet_id', 'answer_sheet_status',
             'teacher', 'teacher_name',
-            'role', 'is_final', 'comparison_locked',
+            'role', 'version', 'is_final', 'comparison_locked',
             'section_results', 'total_marks', 'submitted_at', 'graded_at',
             'last_edited_at', 'pdf_version_at_grading',
             'was_amended', 'amended_at',
@@ -37,7 +37,7 @@ class EvaluationResultSerializer(serializers.ModelSerializer):
             'id', 'submitted_at', 'graded_at', 'last_edited_at',
             'teacher', 'total_marks', 'was_amended', 'amended_at',
             'marked_pdf_path', 'answer_sheet_status',
-            'is_final', 'comparison_locked',
+            'version', 'is_final', 'comparison_locked',
             'pdf_status', 'pdf_error',
             'excluded_part_ids',
         ]
@@ -216,4 +216,48 @@ class EvaluationRevisionSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'evaluation', 'previous_section_results', 'previous_total',
             'changed_by', 'changed_by_name', 'changed_at', 'reason',
+        ]
+
+
+
+class EvaluationVersionSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(source='created_by.full_name', read_only=True)
+
+    class Meta:
+        model = EvaluationVersion
+        fields = [
+            'id', 'evaluation', 'version_number',
+            'section_results', 'mark_positions', 'blank_pages',
+            'total_marks', 'marked_pdf_path',
+            'created_by', 'created_by_name', 'created_at', 'reason',
+        ]
+
+
+class QCFlagSerializer(serializers.ModelSerializer):
+    flagged_by_name = serializers.CharField(source='flagged_by.full_name', read_only=True)
+    assessor_name = serializers.CharField(source='assessor.full_name', read_only=True)
+    answer_sheet_id = serializers.IntegerField(source='evaluation.answer_sheet_id', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+
+    class Meta:
+        model = QCFlag
+        fields = [
+            'id', 'evaluation', 'evaluation_version', 'correction_version',
+            'source_version', 'question_id', 'display_label',
+            'message', 'status', 'status_display',
+            'flagged_by', 'flagged_by_name',
+            'assessor', 'assessor_name',
+            'answer_sheet_id',
+            'marks_before', 'marks_after', 'status_history',
+            'correction_evaluation',
+            'created_at', 'resolved_at',
+        ]
+        read_only_fields = [
+            'id', 'evaluation_version', 'correction_version', 'source_version',
+            'flagged_by', 'flagged_by_name',
+            'assessor', 'assessor_name',
+            'answer_sheet_id',
+            'status', 'status_display', 'marks_after', 'status_history',
+            'correction_evaluation',
+            'created_at', 'resolved_at',
         ]

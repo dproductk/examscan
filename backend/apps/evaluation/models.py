@@ -29,6 +29,7 @@ class EvaluationResult(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='evaluations'
     )
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='assessor')
+    version = models.PositiveIntegerField(default=1)
     is_final = models.BooleanField(default=False)
     comparison_locked = models.BooleanField(default=False)
 
@@ -210,6 +211,7 @@ class Notification(models.Model):
         ('MODERATION_FAILED', 'Moderation Failed'),
         ('PAPERS_UNLOCKED', 'Papers Unlocked'),
         ('CRIT_ASSESS_PENDING', 'Critical Assessment Pending'),
+        ('QC_FLAGGED', 'QC Flagged for Correction'),
     ]
 
     recipient = models.ForeignKey(
@@ -253,3 +255,98 @@ class CriticalAssessmentVerification(models.Model):
 
     def __str__(self):
         return f"Critical verification for sample #{self.moderation_sample_id}"
+
+
+
+class EvaluationVersion(models.Model):
+    """
+    Immutable snapshot of an EvaluationResult at a specific version number.
+    Preserves the original evaluation and its marked PDF when QC corrections
+    create new versions.
+    """
+    evaluation = models.ForeignKey(
+        EvaluationResult, on_delete=models.CASCADE, related_name='versions',
+    )
+    version_number = models.PositiveIntegerField()
+    section_results = models.JSONField()
+    mark_positions = models.JSONField(default=list)
+    blank_pages = models.JSONField(default=list, blank=True)
+    total_marks = models.PositiveIntegerField()
+    marked_pdf_path = models.CharField(max_length=500, blank=True, null=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    reason = models.CharField(max_length=200, blank=True, default='')
+
+    class Meta:
+        db_table = 'evaluation_versions'
+        unique_together = ('evaluation', 'version_number')
+        ordering = ['-version_number']
+
+    def __str__(self):
+        return f"Eval #{self.evaluation_id} v{self.version_number} ({self.total_marks} marks)"
+
+
+class QCFlag(models.Model):
+    """
+    A question-level Quality Check flag raised by the Exam Department
+    against a submitted evaluation. Each flag authorises the original
+    assessor to correct exactly the specified question part.
+
+    Lifecycle:
+        flagged  → correction_submitted
+    A new flag is needed for every subsequent edit.
+    """
+    STATUS_CHOICES = [
+        ('flagged', 'Flagged for correction'),
+        ('correction_submitted', 'Correction submitted'),
+    ]
+
+    evaluation = models.ForeignKey(
+        EvaluationResult, on_delete=models.CASCADE, related_name='qc_flags',
+    )
+    evaluation_version = models.PositiveIntegerField(default=1)
+    correction_version = models.PositiveIntegerField(null=True, blank=True)
+    source_version = models.ForeignKey(
+        EvaluationVersion, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='qc_flags',
+    )
+    # Frozen identifiers tied to the saved paper (scheme-independent).
+    # question_id  = part_id (stable key, e.g. "part_q0_sq0_p0")
+    # display_label = human label snapshot, e.g. "Q2(B)(1)"
+    question_id = models.CharField(max_length=200)
+    display_label = models.CharField(max_length=200, blank=True, default='')
+
+    message = models.TextField(blank=True, default='')
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='flagged')
+
+    flagged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True,
+        related_name='qc_flags_created',
+    )
+    assessor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True,
+        related_name='qc_flags_assigned',
+    )
+
+    # Marks snapshot at flag time
+    marks_before = models.JSONField(null=True, blank=True)
+    marks_after = models.JSONField(null=True, blank=True)
+    status_history = models.JSONField(default=list, blank=True)
+
+    # Link to the correction version created when the assessor submits
+    correction_evaluation = models.ForeignKey(
+        EvaluationResult, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='qc_correction_source',
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'qc_flags'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"QC flag {self.question_id} on Eval #{self.evaluation_id} [{self.status}]"

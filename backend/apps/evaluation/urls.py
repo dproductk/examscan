@@ -19,6 +19,12 @@ from .views import (
     VerifyHighScoreView,
     RequestCriticalComparisonView,
     CorrectCriticalMarksView,
+    # Question-level Quality Check (QC)
+    QCPaperListView,
+    QCPaperDetailView,
+    QCFlagCreateView,
+    AssessorQCPapersView,
+    QCCorrectionSubmitView,
 )
 
 urlpatterns = [
@@ -48,6 +54,13 @@ urlpatterns = [
 
     # Critical Assessment — assessor corrects failed paper
     path('<int:sheet_id>/correct-critical-marks/', CorrectCriticalMarksView.as_view(), name='correct-critical-marks'),
+
+    # Question-level Quality Check (QC)
+    path('qc/papers/', QCPaperListView.as_view(), name='qc-paper-list'),
+    path('qc/my-papers/', AssessorQCPapersView.as_view(), name='qc-my-papers'),
+    path('qc/papers/<int:sheet_id>/', QCPaperDetailView.as_view(), name='qc-paper-detail'),
+    path('qc/papers/<int:sheet_id>/flag/', QCFlagCreateView.as_view(), name='qc-flag-create'),
+    path('qc/papers/<int:sheet_id>/submit-correction/', QCCorrectionSubmitView.as_view(), name='qc-submit-correction'),
 ]
 
 # Moderation URLs

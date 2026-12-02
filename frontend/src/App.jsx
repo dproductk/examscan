@@ -22,6 +22,8 @@ import AuditLog from './pages/examdept/AuditLog'
 import Reports from './pages/examdept/Reports'
 import TokenManager from './pages/examdept/TokenManager'
 import UserManagement from './pages/examdept/UserManagement'
+import QCManager from './pages/examdept/QCManager'
+import QCReviewScreen from './pages/examdept/QCReviewScreen'
 
 function App() {
   return (
@@ -138,6 +140,22 @@ function App() {
         element={
           <ProtectedRoute allowedRole="exam_dept">
             <TokenManager />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/exam/qc"
+        element={
+          <ProtectedRoute allowedRole="exam_dept">
+            <QCManager />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/exam/qc/:sheetId"
+        element={
+          <ProtectedRoute allowedRole="exam_dept" disableLayout={true}>
+            <QCReviewScreen />
           </ProtectedRoute>
         }
       />

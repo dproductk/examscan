@@ -2,6 +2,7 @@
 URL configuration for examflow_project.
 """
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
@@ -13,7 +14,14 @@ from apps.evaluation.views import (
     CriticalAssessmentStatusView,
 )
 
+
+def health_check(_request):
+    return JsonResponse({'status': 'ok'})
+
+
 urlpatterns = [
+    path('health', health_check, name='health-check'),
+    path('health/', health_check, name='health-check-slash'),
     path('admin/', admin.site.urls),
 
     # Auth

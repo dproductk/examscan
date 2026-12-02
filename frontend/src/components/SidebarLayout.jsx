@@ -50,6 +50,7 @@ function SidebarLayout({ children }) {
         { label: 'Assign Teachers', path: '/exam/assign', icon: '🧑‍🏫' },
         { label: 'Subjects & Schemes', path: '/exam/schemes', icon: '📚' },
         { label: 'Token Manager', path: '/exam/tokens', icon: '🏷️' },
+        { label: 'Quality Check', path: '/exam/qc', icon: '🔎' },
         { label: 'Reports', path: '/exam/reports', icon: '📊' },
       ];
     } else if (role === 'scanning_staff') {
