@@ -33,6 +33,8 @@ from reportlab.lib.colors import HexColor, white
 from reportlab.lib.utils import ImageReader
 from pypdf import PdfReader, PdfWriter
 
+from utils.badge_labels import build_part_label_map
+
 
 BADGE_MIN_WIDTH = 44   # points
 BADGE_HEIGHT    = 24   # points
@@ -212,8 +214,10 @@ def annotate_pdf(
 
     # Build authoritative marks lookup if section_results provided
     part_marks = {}
+    part_labels = {}
     if section_results:
         from utils.scoring import get_part_stable_id
+        part_labels = build_part_label_map(section_results)
         for q_idx, q in enumerate(section_results):
             q_name = q.get('name', '')
             for sq_idx, sq in enumerate(q.get('sub_questions', [])):
@@ -250,6 +254,12 @@ def annotate_pdf(
         b_id = b_copy.get('part_id') or b_copy.get('question_id')
         if b_id in part_marks:
             b_copy['value'] = part_marks[b_id]
+        # Older evaluations stored only a question id — rebuild the label
+        # from section_results so the badge never falls back to a bare number.
+        if not b_copy.get('label') and b_id is not None:
+            fallback_label = part_labels.get(str(b_id))
+            if fallback_label:
+                b_copy['label'] = fallback_label
         page_no = int(b_copy.get('page') or 1)
         pages_with_badges.setdefault(page_no, []).append(b_copy)
 

@@ -16,6 +16,7 @@ from apps.scanning.models import MarkingScheme, AnswerSheet, Subject, Bundle
 from apps.scanning.serializers import MarkingSchemeSerializer
 from apps.audit.models import AuditLog
 from utils.audit_helper import log_action
+from utils.badge_labels import enrich_mark_positions
 from utils.scoring import compute_evaluation_score, get_part_stable_id
 from .models import (
     EvaluationResult, BundleAssignment, ModerationSample,
@@ -264,6 +265,14 @@ class EvaluationCreateView(APIView):
         )
         serializer.is_valid(raise_exception=True)
 
+        # Keep the printed question label on every badge. Frontends normally
+        # send it, but older clients and drafts may not.
+        effective_section_results = (
+            serializer.validated_data.get('section_results')
+            or (existing.section_results if existing else [])
+        )
+        mark_positions = enrich_mark_positions(mark_positions, effective_section_results)
+
         # Set authoritative is_extra flag on mark_positions for final submission
         excluded_ids = set(getattr(serializer, '_excluded_part_ids', []))
         for item in mark_positions:
@@ -400,7 +409,7 @@ class EvaluationAmendView(APIView):
 
         excluded_ids = set(getattr(serializer, '_excluded_part_ids', []))
         amended_positions = []
-        for badge in (result.mark_positions or []):
+        for badge in enrich_mark_positions(result.mark_positions, result.section_results):
             b_copy = dict(badge)
             b_id = b_copy.get('part_id') or b_copy.get('question_id')
             if b_id in part_marks and part_marks[b_id] is not None:
@@ -465,6 +474,7 @@ class SaveEvaluationDraftView(APIView):
         scoring_res = compute_evaluation_score(section_results)
         total = scoring_res['total_marks']
         clean_section_results = scoring_res['section_results']
+        mark_positions = enrich_mark_positions(mark_positions, clean_section_results)
 
         # Ensure draft badges do not display final asterisk
         draft_mark_positions = []
@@ -1031,6 +1041,7 @@ class VerifyHighScoreView(APIView):
         serializer.is_valid(raise_exception=True)
         section_results = serializer.validated_data['section_results']
         total = getattr(serializer, '_computed_total', 0)
+        mark_positions = enrich_mark_positions(mark_positions, section_results)
 
         # Get assessor's section_results for diff
         try:
@@ -1103,7 +1114,9 @@ class VerifyHighScoreView(APIView):
         if 'blank_pages' in request.data:
             moderator_defaults['blank_pages'] = _clean_blank_pages(request.data.get('blank_pages'))
         if 'mark_positions' in request.data and isinstance(request.data.get('mark_positions'), list):
-            moderator_defaults['mark_positions'] = request.data.get('mark_positions')
+            moderator_defaults['mark_positions'] = enrich_mark_positions(
+                request.data.get('mark_positions'), section_results,
+            )
 
         moderator_eval, created = EvaluationResult.objects.update_or_create(
             answer_sheet=sheet,
@@ -1233,6 +1246,7 @@ class CorrectCriticalMarksView(APIView):
         serializer.is_valid(raise_exception=True)
         section_results = serializer.validated_data['section_results']
         total = getattr(serializer, '_computed_total', 0)
+        mark_positions = enrich_mark_positions(mark_positions, section_results)
 
         # Create revision before correction
         try:
@@ -1764,6 +1778,8 @@ class QCCorrectionSubmitView(APIView):
                 raw_pid = pos.get('part_id') or pos.get('question_id')
                 pid = alias_map.get(str(raw_pid), str(raw_pid))
                 pos['is_extra'] = (pid in excluded_ids)
+
+            new_positions = enrich_mark_positions(new_positions, clean_sections)
 
             old_version = ev.version or 1
             old_total = ev.total_marks

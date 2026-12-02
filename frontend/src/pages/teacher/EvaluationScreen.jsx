@@ -819,6 +819,7 @@ function EvaluationScreen() {
           return {
             part_id: stableId,
             name: p.name,
+            label: formatBadgeLabel(q.name, sq.name, p.name),
             max_marks: p.max_marks,
             marks_obtained: (pl !== null && pl !== undefined && typeof pl.value === 'number') ? pl.value : null,
           }
