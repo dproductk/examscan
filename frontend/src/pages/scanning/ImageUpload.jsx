@@ -18,6 +18,7 @@ function ImageUpload() {
   const fileInputRef = useRef(null)
   const webcamRef = useRef(null)
   const pedalBusyRef = useRef(false)
+  const autoRedirectedRef = useRef(false)
 
   const [images, setImages] = useState([]) // [{id, preview, token, pageNumber}]
   const [currentToken, setCurrentToken] = useState('')
@@ -51,6 +52,20 @@ function ImageUpload() {
   useEffect(() => {
     loadBundle()
   }, [bundleId])
+
+  // Once every expected sheet is captured, go straight to the review page.
+  // The old "All sheets captured!" screen only added an extra click.
+  useEffect(() => {
+    if (!bundle) return
+    const complete = bundle.sheets_count >= bundle.total_sheets
+    if (!complete) {
+      autoRedirectedRef.current = false
+      return
+    }
+    if (uploading || finalizing || autoRedirectedRef.current) return
+    autoRedirectedRef.current = true
+    navigate(`/scanning/review/${bundleId}`, { replace: true })
+  }, [bundle, uploading, finalizing, bundleId, navigate])
 
   const handleDevices = useCallback(
     (mediaDevices) => {
@@ -357,9 +372,7 @@ function ImageUpload() {
         <div className="card" style={{ marginBottom: '1.5rem', textAlign: 'center', padding: '2rem' }}>
           {isScanningComplete ? (
             <div style={{ padding: '2rem' }}>
-              <h2 style={{ color: 'var(--color-success)', marginBottom: '1rem' }}>All sheets captured!</h2>
-              <p style={{ color: 'var(--text-secondary)' }}>You have successfully scanned {bundle.total_sheets} sheets for this bundle. You can now finalize and submit.</p>
-              <button className="btn btn-success btn-lg" style={{ marginTop: '1.5rem' }} onClick={() => navigate(`/scanning/review/${bundleId}`)}>Review & Submit Bundle</button>
+              <LoadingSpinner message="All sheets captured — opening bundle review…" />
             </div>
           ) : !showCamera ? (
             <>
