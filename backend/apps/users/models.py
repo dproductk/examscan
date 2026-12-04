@@ -14,11 +14,22 @@ class User(AbstractUser):
         ('exam_dept', 'Exam Department'),
     ]
 
+    MARKING_METHOD_CHOICES = [
+        ('increment', 'Increment'),
+        ('quickmark', 'Quick Mark'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     role = models.CharField(max_length=20, choices=ROLE_CHOICES)
     full_name = models.CharField(max_length=150)
     email = models.EmailField(unique=True)
     must_change_password = models.BooleanField(default=False)
+    marking_method = models.CharField(
+        max_length=20,
+        choices=MARKING_METHOD_CHOICES,
+        default='increment',
+        help_text='Preferred marking technique, applied to every paper.',
+    )
 
     class Meta:
         db_table = 'users'

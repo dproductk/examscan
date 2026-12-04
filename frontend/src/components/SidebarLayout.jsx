@@ -147,9 +147,12 @@ function SidebarLayout({ children }) {
             <span className="user-role">{formatRole(user?.role)}</span>
             <span className="user-name">{user?.fullName || user?.username || 'User'}</span>
           </div>
-          <button className="sign-out-btn" onClick={handleLogout}>
-            Sign Out
-          </button>
+          {/* Teachers sign out from Dashboard → Settings; other roles still need this. */}
+          {user?.role !== 'teacher' && (
+            <button className="sign-out-btn" onClick={handleLogout}>
+              Sign Out
+            </button>
+          )}
         </div>
       </aside>
 

@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react'
+import { getPreferences, updatePreferences } from '../api/auth'
 
 const AuthContext = createContext(null)
 
@@ -22,13 +23,30 @@ export function AuthProvider({ children }) {
       } catch {
         sessionStorage.clear()
       }
+      // Keep the saved marking technique in sync with the server.
+      getPreferences()
+        .then((res) => {
+          setUser((prev) => {
+            if (!prev) return prev
+            const updated = { ...prev, markingMethod: res.data.marking_method }
+            sessionStorage.setItem('user', JSON.stringify(updated))
+            return updated
+          })
+        })
+        .catch(() => { /* keep the cached value */ })
     }
     setLoading(false)
   }, [])
 
   const login = (data) => {
-    const { access, refresh, user_id, role, full_name, must_change_password } = data
-    const userObj = { userId: user_id, role, fullName: full_name, mustChangePassword: must_change_password }
+    const { access, refresh, user_id, role, full_name, must_change_password, marking_method } = data
+    const userObj = {
+      userId: user_id,
+      role,
+      fullName: full_name,
+      mustChangePassword: must_change_password,
+      markingMethod: marking_method || 'increment',
+    }
 
     setAccessToken(access)
     setRefreshToken(refresh)
@@ -47,6 +65,19 @@ export function AuthProvider({ children }) {
     sessionStorage.clear()
   }
 
+  // Persist the marking technique on the server and in the active session.
+  const updateMarkingMethod = async (method) => {
+    const res = await updatePreferences({ marking_method: method })
+    const saved = res.data.marking_method
+    setUser((prev) => {
+      if (!prev) return prev
+      const updated = { ...prev, markingMethod: saved }
+      sessionStorage.setItem('user', JSON.stringify(updated))
+      return updated
+    })
+    return saved
+  }
+
   const value = {
     user,
     accessToken,
@@ -54,6 +85,8 @@ export function AuthProvider({ children }) {
     loading,
     login,
     logout,
+    updateMarkingMethod,
+    markingMethod: user?.markingMethod || 'increment',
     isAuthenticated: !!accessToken,
   }
 

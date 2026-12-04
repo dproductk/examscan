@@ -127,7 +127,7 @@ function populatePlacementsFromSaved(evalDataOrPositions, schemeObj) {
 
 function EvaluationScreen() {
   const { id } = useParams()
-  const { user, accessToken, logout } = useAuth()
+  const { user, accessToken, logout, markingMethod: savedMarkingMethod } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
 
@@ -154,8 +154,13 @@ function EvaluationScreen() {
   const [showNoQHint, setShowNoQHint] = useState(false)
   const [lastSaved, setLastSaved] = useState(null)
   const [loadedPaperId, setLoadedPaperId] = useState(null)
-  const [markingMethod, setMarkingMethod] = useState('increment') // 'increment' | 'quickmark'
+  // Marking technique is chosen once in Dashboard → Settings
+  const [markingMethod, setMarkingMethod] = useState(savedMarkingMethod || 'increment')
   const [quickMarkState, setQuickMarkState] = useState(null)
+
+  useEffect(() => {
+    if (savedMarkingMethod) setMarkingMethod(savedMarkingMethod)
+  }, [savedMarkingMethod])
 
   // Critical assessment state
   const [assessorSectionResults, setAssessorSectionResults] = useState(null)
@@ -1225,32 +1230,6 @@ function EvaluationScreen() {
                   </span>
                 )}
                 <span style={{ fontSize: '14px', fontWeight: 600, color: '#1D9E75' }}>{markedCount} / {totalQuestions}</span>
-              </div>
-            </div>
-
-            {/* Marking method selector */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '10px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)' }}>Marking method:</span>
-              <div className="mod-tabs" style={{ padding: '2px' }}>
-                <button
-                  type="button"
-                  className={`mod-tab ${markingMethod === 'increment' ? 'mod-tab-active' : ''}`}
-                  onClick={() => { setMarkingMethod('increment'); setQuickMarkState(null) }}
-                  style={{ padding: '3px 10px', fontSize: '12px', borderRadius: '4px' }}
-                  id="method-increment-btn"
-                  title="First click places 0; each further click adds 0.5. Right-click a sticker to subtract 0.5."
-                >
-                  Increment
-                </button>
-                <button
-                  type="button"
-                  className={`mod-tab ${markingMethod === 'quickmark' ? 'mod-tab-active' : ''}`}
-                  onClick={() => setMarkingMethod('quickmark')}
-                  style={{ padding: '3px 10px', fontSize: '12px', borderRadius: '4px' }}
-                  id="method-quickmark-btn"
-                >
-                  Quick Mark
-                </button>
               </div>
             </div>
 

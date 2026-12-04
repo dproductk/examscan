@@ -55,6 +55,7 @@ function SessionCreate() {
   const handleScan = (result) => {
     if (result && result.length > 0) {
       const rawText = result[0].rawValue;
+      let handled = false;
       try {
         const parsed = JSON.parse(rawText);
         setQrRawData(parsed.q || rawText);
@@ -66,9 +67,23 @@ function SessionCreate() {
         }
         if (parsed.b) setBundleNumber(parsed.b);
         if (parsed.c) setTotalSheets(parsed.c);
+        handled = true;
       } catch (e) {
-        setQrRawData(rawText);
+        // Compact format: subject|bundle|sheets|hash
+        const parts = rawText.split('|');
+        if (parts.length >= 3) {
+          setQrRawData(parts[3] || rawText);
+          if (parts[0]) {
+            setSubjectId(parts[0]);
+            const subjectObj = subjects.find(sub => sub.id === parseInt(parts[0]));
+            if (subjectObj && subjectObj.department) setDepartmentFilter(subjectObj.department);
+          }
+          if (parts[1]) setBundleNumber(parts[1]);
+          if (parts[2]) setTotalSheets(parts[2]);
+          handled = true;
+        }
       }
+      if (!handled) setQrRawData(rawText);
       setShowCamera(false)
       setShowManualForm(true) // auto-advance to form with QR data pre-filled
     }

@@ -8,3 +8,9 @@ export const refreshToken = (refresh) =>
 
 export const changePassword = (data) =>
   axiosInstance.post('/api/auth/change-password/', data)
+
+export const getPreferences = () =>
+  axiosInstance.get('/api/auth/preferences/')
+
+export const updatePreferences = (data) =>
+  axiosInstance.patch('/api/auth/preferences/', data)

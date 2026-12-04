@@ -1041,7 +1041,6 @@ class VerifyHighScoreView(APIView):
         serializer.is_valid(raise_exception=True)
         section_results = serializer.validated_data['section_results']
         total = getattr(serializer, '_computed_total', 0)
-        mark_positions = enrich_mark_positions(mark_positions, section_results)
 
         # Get assessor's section_results for diff
         try:

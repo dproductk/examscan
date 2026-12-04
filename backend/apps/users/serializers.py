@@ -22,6 +22,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         data['full_name'] = self.user.full_name
         data['user_id'] = str(self.user.id)
         data['must_change_password'] = self.user.must_change_password
+        data['marking_method'] = self.user.marking_method
         return data
 
 
@@ -62,6 +63,12 @@ class UserCreateSerializer(serializers.ModelSerializer):
         user.set_password(password)
         user.save()
         return user
+
+
+class UserPreferencesSerializer(serializers.Serializer):
+    """Serializer for a user's own preferences."""
+
+    marking_method = serializers.ChoiceField(choices=User.MARKING_METHOD_CHOICES)
 
 
 class ChangePasswordSerializer(serializers.Serializer):

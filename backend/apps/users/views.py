@@ -7,7 +7,13 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.users.permissions import IsExamDept
 from utils.audit_helper import log_action
-from .serializers import CustomTokenObtainPairSerializer, ChangePasswordSerializer, UserSerializer, UserCreateSerializer
+from .serializers import (
+    CustomTokenObtainPairSerializer,
+    ChangePasswordSerializer,
+    UserPreferencesSerializer,
+    UserSerializer,
+    UserCreateSerializer,
+)
 from .models import User
 
 
@@ -62,6 +68,28 @@ class ChangePasswordView(APIView):
         )
 
         return Response({'message': 'Password changed successfully.'}, status=status.HTTP_200_OK)
+
+
+class UserPreferencesView(APIView):
+    """
+    GET/PATCH /api/auth/preferences/
+    Read or update the logged-in user's own preferences.
+    Currently stores the marking technique, which applies to every paper.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response({'marking_method': request.user.marking_method})
+
+    def patch(self, request):
+        serializer = UserPreferencesSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user = request.user
+        user.marking_method = serializer.validated_data['marking_method']
+        user.save(update_fields=['marking_method'])
+
+        return Response({'marking_method': user.marking_method})
 
 
 # ─────────────────────────────────────────────────────────

@@ -1,31 +1,39 @@
 """
 token_crypto.py
 ---------------
-Generates and decrypts short opaque tokens for roll numbers.
+Generates short, non-reversible random tokens for roll numbers.
 
 Algorithm:
-  - AES-128-CBC encryption of the roll number string
-  - Output encoded with Base32 (uppercase, no padding) -> short printable token
-  - Tokens are 8-26 characters depending on roll number length
+  - 6 random characters from the Base32 alphabet (A-Z, 2-7)
+  - The token is an opaque database key: StudentToken maps token -> roll number,
+    so it never needs to be decrypted.
+
+Why random instead of encrypted:
+  - Barcodes are shorter (6 chars instead of 26), which keeps CODE128 labels
+    compact and easy to scan.
+  - 6 chars give ~1.07 billion combinations, so 10k+ tokens collide rarely
+    and the caller retries on the unique-constraint error.
 
 Usage:
-  token = generate_token("2023CS045")   -> e.g. "XK729FABMN2Q..."
-  roll  = decrypt_token("XK729FABMN2Q...")   -> "2023CS045"
+  token = generate_token("2023CS045")   -> e.g. "A7K2M9"
 
-The SECRET_TOKEN_KEY (32 hex chars = 16 bytes AES key) must be set in .env
-The SECRET_TOKEN_IV  (32 hex chars = 16 bytes IV) must be set in .env
+Legacy tokens created by the old AES/Base32 scheme are still 26 chars. They
+remain valid because lookup is by string equality; decrypt_token() is kept
+only so those old tokens can still be decoded if ever needed.
 
-NOTE: A 4-byte random nonce is prepended to the plaintext before encryption
-so that every call produces a *unique* token even for the same roll number.
-This prevents the IntegrityError that occurs when two identical roll numbers
-(or roll numbers whose AES blocks collide) are inserted into StudentToken.
+The SECRET_TOKEN_KEY / SECRET_TOKEN_IV are only used by decrypt_token for
+legacy tokens.
 """
 
 import base64
-import os
+import secrets
+
+# Base32 alphabet (A-Z, 2-7) — no 0/1/8/9, so there is no 0/O or 1/I confusion.
+TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+TOKEN_LENGTH = 6
 
 from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad, unpad
+from Crypto.Util.Padding import unpad
 from decouple import config
 
 SECRET_KEY_HEX = config('TOKEN_AES_KEY')   # 32 hex chars = 16 bytes
@@ -40,26 +48,16 @@ def _get_key_iv():
     return key, iv
 
 
-def generate_token(roll_number: str) -> str:
+def generate_token(roll_number: str | None = None) -> str:
     """
-    Encrypts roll_number -> returns a short uppercase Base32 token.
+    Returns a short, unique-enough opaque token (6 Base32 characters).
 
-    A 4-byte random nonce is prepended to the plaintext before AES encryption
-    so that every invocation produces a distinct ciphertext (and therefore a
-    distinct token), even when the same roll_number is passed twice.  This
-    prevents the unique-constraint violation on the 'token' column.
-
-    Format of decrypted plaintext: [4-byte nonce][roll_number UTF-8 bytes]
+    The ``roll_number`` argument is accepted for backwards compatibility but is
+    no longer used: the token is now a random database key rather than an
+    encrypted roll number. Uniqueness is guaranteed by the StudentToken unique
+    constraint plus the caller's retry loop.
     """
-    key, iv = _get_key_iv()
-    nonce = os.urandom(4)
-    plaintext = nonce + roll_number.encode('utf-8')
-    cipher = AES.new(key, AES.MODE_CBC, iv)
-    padded = pad(plaintext, AES.block_size)
-    encrypted = cipher.encrypt(padded)
-    # Base32 encode -> strip '=' padding -> uppercase
-    token = base64.b32encode(encrypted).decode('utf-8').rstrip('=')
-    return token
+    return ''.join(secrets.choice(TOKEN_ALPHABET) for _ in range(TOKEN_LENGTH))
 
 
 def decrypt_token(token: str) -> str:

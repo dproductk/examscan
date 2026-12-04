@@ -7,12 +7,17 @@ import { API_BASE_URL } from '../../api/config'
 import LoadingSpinner from '../../components/LoadingSpinner'
 import Webcam from 'react-webcam'
 
+// ── Bluetooth foot pedal ─────────────────────────────────────────────────
+// The key your pedal sends. Change ONLY this line to match a different pedal.
+const PEDAL_KEY = 'F6'
+
 function ImageUpload() {
   const { bundleId } = useParams()
   const { user, logout } = useAuth()
   const navigate = useNavigate()
   const fileInputRef = useRef(null)
   const webcamRef = useRef(null)
+  const pedalBusyRef = useRef(false)
 
   const [images, setImages] = useState([]) // [{id, preview, token, pageNumber}]
   const [currentToken, setCurrentToken] = useState('')
@@ -21,7 +26,7 @@ function ImageUpload() {
   const [finalizing, setFinalizing] = useState(false)
   const [message, setMessage] = useState({ type: '', text: '' })
   const [showCamera, setShowCamera] = useState(false)
-  
+
   // Camera selection states
   const [devices, setDevices] = useState([])
   const [selectedDevice, setSelectedDevice] = useState('')
@@ -51,7 +56,7 @@ function ImageUpload() {
     (mediaDevices) => {
       const videoDevices = mediaDevices.filter(({ kind }) => kind === 'videoinput')
       setDevices(videoDevices)
-      
+
       setSelectedDevice(prevDevice => {
         if (prevDevice && videoDevices.some(d => d.deviceId === prevDevice)) {
           return prevDevice;
@@ -64,13 +69,13 @@ function ImageUpload() {
 
   useEffect(() => {
     const loadDevices = () => navigator.mediaDevices.enumerateDevices().then(handleDevices)
-    
+
     // Initial load
     loadDevices()
-    
+
     // Listen for USB plug/unplug events
     navigator.mediaDevices.addEventListener('devicechange', loadDevices)
-    
+
     return () => {
       navigator.mediaDevices.removeEventListener('devicechange', loadDevices)
     }
@@ -81,7 +86,6 @@ function ImageUpload() {
 
     setUploading(true)
     setMessage({ type: '', text: '' })
-    setShowCamera(false)
 
     const formData = new FormData()
     formData.append('image', file)
@@ -155,7 +159,7 @@ function ImageUpload() {
           canvas.height = ipWebcamRef.current.naturalHeight || 480
           const ctx = canvas.getContext('2d')
           ctx.drawImage(ipWebcamRef.current, 0, 0, canvas.width, canvas.height)
-          
+
           canvas.toBlob((blob) => {
             if (blob) {
               const file = new File([blob], 'captured_page.jpg', { type: 'image/jpeg' })
@@ -171,6 +175,57 @@ function ImageUpload() {
       }
     }
   }, [ipWebcamUrl, ipWebcamRef, images.length, isFirstPage, currentToken])
+
+  // ── Foot pedal shortcut ────────────────────────────────────────────────
+  // Pressing PEDAL_KEY opens the camera (if closed) or takes a photo.
+  useEffect(() => {
+    const handlePedal = (event) => {
+      if (event.key !== PEDAL_KEY) return
+
+      // Always stop the browser's own action for this key (F5 = refresh, etc.).
+      event.preventDefault()
+      event.stopPropagation()
+
+      if (event.repeat) return
+
+      // Never trigger while the user is typing in a text field.
+      const el = event.target
+      const isTyping =
+        el?.tagName === 'TEXTAREA' ||
+        el?.isContentEditable ||
+        (el?.tagName === 'INPUT' && !['button', 'checkbox', 'radio', 'file', 'submit', 'reset'].includes(el.type))
+      if (isTyping) return
+
+      // Ignore extra presses while the previous photo is still uploading.
+      if (uploading || finalizing || pedalBusyRef.current) return
+
+      if (!showCamera) {
+        const complete = bundle && bundle.sheets_count >= bundle.total_sheets
+        if (!complete) setShowCamera(true)
+        return
+      }
+
+      pedalBusyRef.current = true
+      window.setTimeout(() => { pedalBusyRef.current = false }, 1200)
+
+      if (selectedDevice === 'ip_webcam') captureIpWebcam()
+      else captureWebcam()
+    }
+
+    window.addEventListener('keydown', handlePedal, true)
+    return () => window.removeEventListener('keydown', handlePedal, true)
+  }, [showCamera, uploading, finalizing, selectedDevice, captureWebcam, captureIpWebcam, bundle])
+
+  // Safety net: warn before an accidental refresh/close loses captured pages.
+  useEffect(() => {
+    if (images.length === 0) return
+    const warn = (event) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [images.length])
 
   const handleDelete = async (imageId, index) => {
     try {
@@ -246,8 +301,8 @@ function ImageUpload() {
                 <div style={{ fontSize: '1.5rem', fontWeight: 800 }}>{bundle.sheets_count} <span style={{ fontSize: '0.9rem', fontWeight: 400, opacity: 0.8 }}>/ {bundle.total_sheets}</span></div>
                 <div style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Sheets Scanned</div>
               </div>
-              
-              <button 
+
+              <button
                 className={`btn ${isScanningComplete ? 'btn-secondary' : 'btn-primary'}`}
                 style={{ opacity: isScanningComplete ? 1 : 0.5, pointerEvents: isScanningComplete ? 'auto' : 'none' }}
                 onClick={() => navigate(`/scanning/review/${bundleId}`)}
@@ -301,11 +356,11 @@ function ImageUpload() {
         {/* Upload area */}
         <div className="card" style={{ marginBottom: '1.5rem', textAlign: 'center', padding: '2rem' }}>
           {isScanningComplete ? (
-             <div style={{ padding: '2rem' }}>
-               <h2 style={{ color: 'var(--color-success)', marginBottom: '1rem' }}>All sheets captured!</h2>
-               <p style={{ color: 'var(--text-secondary)'}}>You have successfully scanned {bundle.total_sheets} sheets for this bundle. You can now finalize and submit.</p>
-               <button className="btn btn-success btn-lg" style={{ marginTop: '1.5rem' }} onClick={() => navigate(`/scanning/review/${bundleId}`)}>Review & Submit Bundle</button>
-             </div>
+            <div style={{ padding: '2rem' }}>
+              <h2 style={{ color: 'var(--color-success)', marginBottom: '1rem' }}>All sheets captured!</h2>
+              <p style={{ color: 'var(--text-secondary)' }}>You have successfully scanned {bundle.total_sheets} sheets for this bundle. You can now finalize and submit.</p>
+              <button className="btn btn-success btn-lg" style={{ marginTop: '1.5rem' }} onClick={() => navigate(`/scanning/review/${bundleId}`)}>Review & Submit Bundle</button>
+            </div>
           ) : !showCamera ? (
             <>
               <button
@@ -322,7 +377,7 @@ function ImageUpload() {
                   ? 'First page must contain the encrypted barcode label for student identification.'
                   : 'Upload subsequent pages in order.'}
               </p>
-              
+
               <div style={{ marginTop: '1.5rem' }}>
                 <input
                   ref={fileInputRef}
@@ -340,15 +395,18 @@ function ImageUpload() {
                 >
                   ▼ Or Select File Manually
                 </button>
+                <p style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-muted)', marginTop: '1rem' }}>
+                  Foot pedal: press <strong>{PEDAL_KEY}</strong> to open the camera.
+                </p>
               </div>
             </>
           ) : (
             <div className="fade-in">
               <div style={{ marginBottom: '1rem', textAlign: 'center' }}>
                 <label className="form-label" style={{ display: 'inline-block', marginRight: '0.5rem' }}>Camera:</label>
-                <select 
-                  className="form-select" 
-                  value={selectedDevice} 
+                <select
+                  className="form-select"
+                  value={selectedDevice}
                   onChange={(e) => setSelectedDevice(e.target.value)}
                   style={{ display: 'inline-block', width: 'auto' }}
                 >
@@ -364,19 +422,19 @@ function ImageUpload() {
                 {selectedDevice === 'ip_webcam' ? (
                   <div style={{ position: 'relative', width: '100%', minHeight: '300px', display: 'flex', flexDirection: 'column' }}>
                     <div style={{ padding: '0.5rem', background: '#222' }}>
-                       <input 
-                         type="text" 
-                         value={ipWebcamUrl}
-                         onChange={(e) => setIpWebcamUrl(e.target.value)}
-                         style={{ width: '100%', padding: '0.5rem', borderRadius: '4px', border: '1px solid #444', background: '#111', color: '#fff' }}
-                         placeholder="e.g., http://192.168.137.14:8080"
-                       />
+                      <input
+                        type="text"
+                        value={ipWebcamUrl}
+                        onChange={(e) => setIpWebcamUrl(e.target.value)}
+                        style={{ width: '100%', padding: '0.5rem', borderRadius: '4px', border: '1px solid #444', background: '#111', color: '#fff' }}
+                        placeholder="e.g., http://192.168.137.14:8080"
+                      />
                     </div>
-                    <img 
+                    <img
                       ref={ipWebcamRef}
                       src={`${API_BASE_URL}/api/answer-sheets/ip-webcam-proxy/?url=${encodeURIComponent(ipWebcamUrl.replace(/\/$/, '') + '/video')}`}
-                      alt="IP Webcam Stream" 
-                      style={{ width: '100%', flexGrow: 1, objectFit: 'contain', background: '#000' }} 
+                      alt="IP Webcam Stream"
+                      style={{ width: '100%', flexGrow: 1, objectFit: 'contain', background: '#000' }}
                       onError={(e) => {
                         e.target.alt = "Failed to load IP stream. Check URL."
                       }}
@@ -401,10 +459,13 @@ function ImageUpload() {
                   }}
                   title="Take Photo"
                 >
-                   <div style={{ width: '48px', height: '48px', border: '2px solid #ccc', borderRadius: '50%' }}></div>
+                  <div style={{ width: '48px', height: '48px', border: '2px solid #ccc', borderRadius: '50%' }}></div>
                 </button>
               </div>
               <div style={{ textAlign: 'center', marginTop: '1rem' }}>
+                <p style={{ fontSize: 'var(--font-size-sm)', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
+                  Foot pedal: press <strong>{PEDAL_KEY}</strong> to capture
+                </p>
                 <button className="btn btn-secondary" onClick={() => setShowCamera(false)}>Cancel Camera</button>
               </div>
             </div>
@@ -433,54 +494,54 @@ function ImageUpload() {
                   borderStyle = '2px solid var(--color-warning)'
                   opacity = 0.85
                 }
-                
+
                 return (
-                <div key={img.id} className="card" style={{ padding: '0.75rem', position: 'relative', border: borderStyle }}>
-                  <img
-                    src={img.preview}
-                    alt={`Page ${img.pageNumber}`}
-                    style={{
-                      width: '100%',
-                      height: '150px',
-                      objectFit: 'cover',
-                      borderRadius: 'var(--radius-sm)',
-                      marginBottom: '0.5rem',
-                      opacity: opacity,
-                    }}
-                  />
-                  {img.is_blurry && (
-                    <div style={{
-                      position: 'absolute', top: '16px', left: '16px', right: '16px',
-                      background: 'var(--color-danger)', color: '#fff',
-                      fontSize: '11px', fontWeight: 700, padding: '4px 8px', textAlign: 'center',
-                      borderRadius: '4px', opacity: 0.95
-                    }}>
-                      ⚠️ Image Unclear
+                  <div key={img.id} className="card" style={{ padding: '0.75rem', position: 'relative', border: borderStyle }}>
+                    <img
+                      src={img.preview}
+                      alt={`Page ${img.pageNumber}`}
+                      style={{
+                        width: '100%',
+                        height: '150px',
+                        objectFit: 'cover',
+                        borderRadius: 'var(--radius-sm)',
+                        marginBottom: '0.5rem',
+                        opacity: opacity,
+                      }}
+                    />
+                    {img.is_blurry && (
+                      <div style={{
+                        position: 'absolute', top: '16px', left: '16px', right: '16px',
+                        background: 'var(--color-danger)', color: '#fff',
+                        fontSize: '11px', fontWeight: 700, padding: '4px 8px', textAlign: 'center',
+                        borderRadius: '4px', opacity: 0.95
+                      }}>
+                        ⚠️ Image Unclear
+                      </div>
+                    )}
+                    {img.is_low_quality && (
+                      <div style={{
+                        position: 'absolute', top: '16px', left: '16px', right: '16px',
+                        background: 'var(--color-warning)', color: '#fff', textShadow: '0 1px 2px rgba(0,0,0,0.2)',
+                        fontSize: '11px', fontWeight: 700, padding: '4px 8px', textAlign: 'center',
+                        borderRadius: '4px', opacity: 0.95
+                      }}>
+                        ⚠️ Low Quality
+                      </div>
+                    )}
+                    <div className="flex-between">
+                      <span style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-muted)' }}>
+                        Page {img.pageNumber} {img.quality_score && `(Score: ${img.quality_score})`}
+                      </span>
+                      <button
+                        className="btn btn-danger btn-sm"
+                        onClick={() => handleDelete(img.id, idx)}
+                        id={`delete-image-${img.id}`}
+                      >
+                        ✕
+                      </button>
                     </div>
-                  )}
-                  {img.is_low_quality && (
-                    <div style={{
-                      position: 'absolute', top: '16px', left: '16px', right: '16px',
-                      background: 'var(--color-warning)', color: '#fff', textShadow: '0 1px 2px rgba(0,0,0,0.2)',
-                      fontSize: '11px', fontWeight: 700, padding: '4px 8px', textAlign: 'center',
-                      borderRadius: '4px', opacity: 0.95
-                    }}>
-                      ⚠️ Low Quality
-                    </div>
-                  )}
-                  <div className="flex-between">
-                    <span style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-muted)' }}>
-                      Page {img.pageNumber} {img.quality_score && `(Score: ${img.quality_score})`}
-                    </span>
-                    <button
-                      className="btn btn-danger btn-sm"
-                      onClick={() => handleDelete(img.id, idx)}
-                      id={`delete-image-${img.id}`}
-                    >
-                      ✕
-                    </button>
                   </div>
-                </div>
                 );
               })}
             </div>

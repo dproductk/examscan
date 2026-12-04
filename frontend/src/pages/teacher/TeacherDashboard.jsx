@@ -13,8 +13,24 @@ import { getMyQCPapers } from '../../api/evaluations'
 import StatusBadge from '../../components/StatusBadge'
 import LoadingSpinner from '../../components/LoadingSpinner'
 
+const settingsMenuItemStyle = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  width: '100%',
+  padding: '0.8rem 1rem',
+  background: 'transparent',
+  border: 'none',
+  borderBottom: '1px solid var(--border-color)',
+  color: 'var(--text-primary)',
+  fontSize: '0.9rem',
+  fontWeight: 500,
+  cursor: 'pointer',
+  textAlign: 'left',
+}
+
 function TeacherDashboard() {
-  const { user, logout } = useAuth()
+  const { user, logout, markingMethod, updateMarkingMethod } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
 
@@ -46,6 +62,12 @@ function TeacherDashboard() {
   const [pwdLoading, setPwdLoading] = useState(false)
   const [pwdMessage, setPwdMessage] = useState({ type: '', text: '' })
   const [toastMessage, setToastMessage] = useState({ type: '', text: '' })
+
+  // Settings menu + marking technique
+  const [showSettingsMenu, setShowSettingsMenu] = useState(false)
+  const [showMarkingModal, setShowMarkingModal] = useState(false)
+  const [selectedMethod, setSelectedMethod] = useState(markingMethod || 'increment')
+  const [savingMethod, setSavingMethod] = useState(false)
 
   useEffect(() => { fetchData() }, [])
 
@@ -149,6 +171,31 @@ function TeacherDashboard() {
         text: err.response?.data?.old_password?.[0] || err.response?.data?.new_password?.[0] || 'Failed.',
       })
     } finally { setPwdLoading(false) }
+  }
+
+  const openMarkingSettings = () => {
+    setSelectedMethod(markingMethod || 'increment')
+    setShowSettingsMenu(false)
+    setShowMarkingModal(true)
+  }
+
+  const handleSaveMarkingMethod = async () => {
+    setSavingMethod(true)
+    try {
+      await updateMarkingMethod(selectedMethod)
+      setShowMarkingModal(false)
+      setToastMessage({ type: 'success', text: 'Marking technique saved. It will apply to every paper.' })
+      setTimeout(() => setToastMessage({ type: '', text: '' }), 4000)
+    } catch {
+      setToastMessage({ type: 'error', text: 'Could not save the marking technique. Please try again.' })
+      setTimeout(() => setToastMessage({ type: '', text: '' }), 5000)
+    } finally { setSavingMethod(false) }
+  }
+
+  const handleLogout = () => {
+    setShowSettingsMenu(false)
+    logout()
+    navigate('/')
   }
 
   const toggleBundle = (bundleId) => {
@@ -296,9 +343,71 @@ function TeacherDashboard() {
             <h1>Dashboard</h1>
             <p>Your assigned marking bundles</p>
           </div>
-          <button className="btn btn-secondary" onClick={() => setShowPasswordModal(true)}>
-            Change Password
-          </button>
+          <div style={{ position: 'relative' }}>
+            <button
+              className="btn btn-secondary"
+              onClick={() => setShowSettingsMenu((v) => !v)}
+              aria-label="Settings"
+              title="Settings"
+              style={{ fontSize: '18px', lineHeight: 1, padding: '0.55rem 0.8rem' }}
+            >
+              ⚙️
+            </button>
+
+            {showSettingsMenu && (
+              <>
+                <div
+                  style={{ position: 'fixed', inset: 0, zIndex: 90 }}
+                  onClick={() => setShowSettingsMenu(false)}
+                />
+                <div
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 'calc(100% + 8px)',
+                    zIndex: 100,
+                    minWidth: '220px',
+                    background: 'var(--bg-card)',
+                    border: '1px solid var(--border-color)',
+                    borderRadius: 'var(--radius-lg)',
+                    boxShadow: '0 12px 32px rgba(0, 0, 0, 0.35)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div style={{ padding: '0.65rem 1rem', fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text-muted)', borderBottom: '1px solid var(--border-color)' }}>
+                    Settings
+                  </div>
+                  <button
+                    onClick={openMarkingSettings}
+                    style={settingsMenuItemStyle}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                      <span>✍️</span> Marking Technique
+                    </span>
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                      {markingMethod === 'quickmark' ? 'Quick Mark' : 'Increment'}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => { setShowSettingsMenu(false); setShowPasswordModal(true) }}
+                    style={settingsMenuItemStyle}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                      <span>🔒</span> Change Password
+                    </span>
+                  </button>
+                  <button
+                    onClick={handleLogout}
+                    style={{ ...settingsMenuItemStyle, color: 'var(--color-danger)', borderBottom: 'none' }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                      <span>↩️</span> Sign Out
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
         {/* Stats */}
@@ -940,6 +1049,80 @@ function TeacherDashboard() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Marking Technique Modal */}
+      {showMarkingModal && (
+        <div className="modal-backdrop" onClick={() => !savingMethod && setShowMarkingModal(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '460px' }}>
+            <div className="modal-header">
+              <h2>Marking Technique</h2>
+              {!savingMethod && (
+                <button className="btn btn-ghost btn-sm" onClick={() => setShowMarkingModal(false)}>✕</button>
+              )}
+            </div>
+
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '1.1rem' }}>
+              Choose once. This technique will be used for every exam paper automatically.
+            </p>
+
+            {[
+              {
+                value: 'increment',
+                icon: '➕',
+                title: 'Increment',
+                desc: 'First click places 0; each further click adds 0.5. Right-click a sticker to subtract 0.5.',
+              },
+              {
+                value: 'quickmark',
+                icon: '⚡',
+                title: 'Quick Mark',
+                desc: 'Pick a mark value from the quick-mark palette and stamp it on the page.',
+              },
+            ].map((opt) => {
+              const active = selectedMethod === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSelectedMethod(opt.value)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: '0.85rem',
+                    width: '100%',
+                    textAlign: 'left',
+                    padding: '0.9rem 1rem',
+                    marginBottom: '0.75rem',
+                    background: active ? 'rgba(99, 102, 241, 0.12)' : 'transparent',
+                    border: `2px solid ${active ? 'var(--color-primary)' : 'var(--border-color)'}`,
+                    borderRadius: 'var(--radius-lg)',
+                    color: 'var(--text-primary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span style={{ fontSize: '1.25rem', lineHeight: 1 }}>{opt.icon}</span>
+                  <span style={{ flex: 1 }}>
+                    <span style={{ display: 'block', fontWeight: 700, marginBottom: '0.2rem' }}>{opt.title}</span>
+                    <span style={{ display: 'block', fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>{opt.desc}</span>
+                  </span>
+                  <span style={{ fontSize: '1rem', color: active ? 'var(--color-primary)' : 'var(--text-muted)' }}>
+                    {active ? '●' : '○'}
+                  </span>
+                </button>
+              )
+            })}
+
+            <div className="modal-footer">
+              <button className="btn btn-secondary" onClick={() => setShowMarkingModal(false)} disabled={savingMethod}>
+                Cancel
+              </button>
+              <button className="btn btn-primary" onClick={handleSaveMarkingMethod} disabled={savingMethod}>
+                {savingMethod ? <LoadingSpinner size={16} /> : 'Save'}
+              </button>
+            </div>
           </div>
         </div>
       )}

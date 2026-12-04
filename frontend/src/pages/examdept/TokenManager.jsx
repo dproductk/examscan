@@ -6,7 +6,7 @@ import LoadingSpinner from '../../components/LoadingSpinner'
 import JsBarcode from 'jsbarcode'
 
 // ── Barcode Label Component ──────────────────────────────
-function BarcodeLabel({ token, width = 1.6, height = 50 }) {
+function BarcodeLabel({ token, width = 2.2, height = 75 }) {
   const svgRef = useRef()
   useEffect(() => {
     if (svgRef.current && token) {
@@ -15,15 +15,16 @@ function BarcodeLabel({ token, width = 1.6, height = 50 }) {
         width: width,
         height: height,
         displayValue: false,
-        margin: 0,
+        // Quiet zone: CODE128 needs blank space on both sides to scan reliably.
+        margin: 10,
       })
     }
   }, [token, width, height])
   
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-      <div style={{ maxWidth: '450px', width: '100%', overflow: 'hidden', display: 'flex', justifyContent: 'center' }}>
-        <svg ref={svgRef} style={{ width: '100%', height: 'auto' }} />
+      <div style={{ maxWidth: '450px', overflow: 'hidden', display: 'flex', justifyContent: 'center' }}>
+        <svg ref={svgRef} style={{ maxWidth: '100%', height: 'auto' }} />
       </div>
       <div style={{ fontSize: '13px', fontFamily: 'monospace', marginTop: '6px', letterSpacing: '1px' }}>
         {token}
@@ -195,13 +196,10 @@ function TokenManager() {
       return
     }
     const randomHash = Math.random().toString(36).substring(2, 8).toUpperCase()
-    const jsonData = JSON.stringify({
-      s: parseInt(selectedSubject),
-      b: bundleNumber,
-      c: parseInt(totalSheets),
-      q: randomHash
-    })
-    setBundleBarcodeData(jsonData)
+    // Compact payload (subject|bundle|sheets|hash) keeps the CODE128 bundle
+    // barcode roughly half as wide as the old JSON string.
+    const compactData = `${parseInt(selectedSubject)}|${bundleNumber}|${parseInt(totalSheets)}|${randomHash}`
+    setBundleBarcodeData(compactData)
     setMessage({ type: 'success', text: 'Bundle barcode generated!' })
   }
 
@@ -546,7 +544,7 @@ function TokenManager() {
                     textAlign: 'center',
                     verticalAlign: 'middle'
                   }}>
-                    <BarcodeLabel token={t.token} width={2} height={60} />
+                    <BarcodeLabel token={t.token} width={2.4} height={85} />
                   </td>
                 </tr>
               ))}
@@ -572,7 +570,7 @@ function TokenManager() {
            </div>
            
            <div style={{ border: '2px solid #000', padding: '2rem', display: 'flex', justifyContent: 'center' }}>
-               <BarcodeLabel token={bundleBarcodeData} width={2} height={100} />
+               <BarcodeLabel token={bundleBarcodeData} width={2.4} height={110} />
            </div>
         </div>
       )}
@@ -582,7 +580,7 @@ function TokenManager() {
         <div className="no-print card" style={{ textAlign: 'center' }}>
            <h3 style={{ marginBottom: '1rem' }}>Generated Bundle Barcode</h3>
            <div style={{ border: '1px solid var(--border-color)', borderRadius: '12px', padding: '2rem', display: 'inline-block', backgroundColor: '#fff', color: '#000', marginBottom: '1rem' }}>
-              <BarcodeLabel token={bundleBarcodeData} width={1.8} height={80} />
+              <BarcodeLabel token={bundleBarcodeData} width={2.2} height={90} />
            </div>
            <div>
                <button className="btn btn-primary btn-lg" onClick={handlePrint}>🖨️ Print Bundle Label</button>
