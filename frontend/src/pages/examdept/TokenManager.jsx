@@ -26,7 +26,7 @@ function BarcodeLabel({ token, width = 2.2, height = 75 }) {
       <div style={{ maxWidth: '450px', overflow: 'hidden', display: 'flex', justifyContent: 'center' }}>
         <svg ref={svgRef} style={{ maxWidth: '100%', height: 'auto' }} />
       </div>
-      <div style={{ fontSize: '13px', fontFamily: 'monospace', marginTop: '6px', letterSpacing: '1px' }}>
+      <div className="barcode-token-text" style={{ fontSize: '13px', fontFamily: 'monospace', marginTop: '6px', letterSpacing: '1px' }}>
         {token}
       </div>
     </div>
@@ -509,37 +509,13 @@ function TokenManager() {
 
       {/* Print-only barcode table */}
       {displayTokens.length > 0 && (
-        <div className="print-only" style={{ padding: '1rem' }}>
-          <h2 style={{ textAlign: 'center', marginBottom: '1rem', fontSize: '1.5rem', fontWeight: 'bold' }}>
-            Barcode List — {subjects.find(s => s.id === parseInt(selectedSubject))?.subject_code || 'Subject'}
-          </h2>
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(2, 1fr)',
-            gap: '8px',
-            margin: '0 auto',
-            maxWidth: '800px',
-          }}>
-            {displayTokens.map((t, idx) => (
-              <div key={idx} style={{
-                border: '1.5px solid #000',
-                padding: '8px',
-                textAlign: 'center',
-                pageBreakInside: 'avoid',
-                breakInside: 'avoid',
-              }}>
-                <div style={{
-                  fontFamily: 'monospace',
-                  fontSize: '1rem',
-                  fontWeight: 'bold',
-                  marginBottom: '4px',
-                }}>
-                  {t.roll_number}
-                </div>
-                <BarcodeLabel token={t.token} width={2.4} height={85} />
-              </div>
-            ))}
-          </div>
+        <div className="print-only barcode-print-sheet">
+          {displayTokens.map((t, idx) => (
+            <div key={idx} className="barcode-cell">
+              <div className="barcode-roll">{t.roll_number}</div>
+              <BarcodeLabel token={t.token} width={2.4} height={72} />
+            </div>
+          ))}
         </div>
       )}
 

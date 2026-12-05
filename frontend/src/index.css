@@ -743,6 +743,56 @@ tr:hover td {
     display: block !important;
   }
 
+  /* 16-up barcode sheet: A4 portrait, 2 columns x 8 rows, no page margin. */
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .barcode-print-sheet {
+    display: grid !important;
+    box-sizing: border-box;
+    grid-template-columns: repeat(2, 1fr);
+    /* Equal ~5mm margin top AND bottom so the sheet fills the page evenly.
+       A4 297mm - (5mm x 2) = 287mm usable; 287 / 8 = 35.875mm per label. */
+    grid-auto-rows: 35.75mm;
+    width: 210mm;
+    margin: 0;
+    padding: 5mm 0;
+  }
+
+  .barcode-print-sheet .barcode-cell {
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 1mm 2mm;
+    overflow: hidden;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  .barcode-print-sheet .barcode-roll {
+    font-family: monospace;
+    font-size: 10pt;
+    font-weight: bold;
+    line-height: 1;
+    margin-bottom: 1mm;
+  }
+
+  .barcode-print-sheet .barcode-token-text {
+    font-size: 8pt !important;
+    letter-spacing: 0.5px !important;
+    margin-top: 0.5mm !important;
+  }
+
   .main-content {
     margin-left: 0 !important;
   }
